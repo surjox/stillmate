@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f4f1eb" />
+    <title>Stillmate — Photo Booth</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600&family=Libre+Baskerville:ital@0;1&display=swap" rel="stylesheet" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <a class="brand" href="#" aria-label="Stillmate home">
+          <span class="brand-mark" aria-hidden="true">
+            <span></span><span></span>
+          </span>
+          <span>Stillmate</span>
+        </a>
+
+        <div class="session-controls">
+          <div class="mode-switch" role="radiogroup" aria-label="Photo mode">
+            <button class="mode-option active" type="button" data-mode="classic" role="radio" aria-checked="true">Classic Booth</button>
+            <button class="mode-option" type="button" data-mode="collab" role="radio" aria-checked="false">Together, Apart</button>
+          </div>
+          <select class="frame-count-select" id="frameCountSelect" aria-label="Number of frames">
+            <option value="2">2 frames</option>
+            <option value="3">3 frames</option>
+            <option value="4" selected>4 frames</option>
+            <option value="5">5 frames</option>
+            <option value="6">6 frames</option>
+          </select>
+          <button class="icon-button" id="fullscreenButton" type="button" aria-label="Enter fullscreen">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3H3v5M16 3h5v5M8 21H3v-5M16 21h5v-5"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <section class="booth" aria-label="Photo strip capture booth">
+        <aside class="camera-controls left-controls">
+          <div class="control-heading">
+            <span class="eyebrow">Choose a mood</span>
+            <span class="step-count" id="stepCount">01 / 04</span>
+          </div>
+          <div class="filter-list" id="filterList" role="radiogroup" aria-label="Photo filter">
+            <button class="filter-button active" type="button" data-filter="natural" role="radio" aria-checked="true">
+              <span class="filter-swatch swatch-natural"></span><span>Natural</span>
+            </button>
+            <button class="filter-button" type="button" data-filter="warm" role="radio" aria-checked="false">
+              <span class="filter-swatch swatch-warm"></span><span>Warm</span>
+            </button>
+            <button class="filter-button" type="button" data-filter="faded" role="radio" aria-checked="false">
+              <span class="filter-swatch swatch-faded"></span><span>Faded</span>
+            </button>
+            <button class="filter-button" type="button" data-filter="mono" role="radio" aria-checked="false">
+              <span class="filter-swatch swatch-mono"></span><span>Mono</span>
+            </button>
+          </div>
+        </aside>
+
+        <section class="strip-column">
+          <div class="strip-status">
+            <span id="sessionLabel">SOLO SESSION</span>
+            <span id="sessionTime">00:00</span>
+          </div>
+
+          <div class="photo-strip" id="photoStrip" aria-live="polite">
+            <div class="strip-header">
+              <span>stillmate</span>
+              <span id="stripDate"></span>
+            </div>
+            <div class="frames" id="frames"></div>
+            <div class="strip-footer">
+              <span>MEMORIES, MADE STILL.</span>
+              <span class="strip-mark">✦</span>
+            </div>
+          </div>
+        </section>
+
+        <aside class="camera-controls right-controls">
+          <div class="capture-panel">
+            <div class="camera-status">
+              <span class="status-dot" id="cameraStatusDot"></span>
+              <span id="cameraStatusText">Connecting camera</span>
+            </div>
+
+            <button class="capture-button" id="captureButton" type="button" aria-label="Capture photograph" disabled>
+              <span class="capture-ring"></span>
+            </button>
+
+            <div class="capture-actions" id="reviewActions" hidden>
+              <button class="text-button retake-button" id="retakeButton" type="button">Retake</button>
+              <button class="confirm-button" id="confirmButton" type="button">Confirm</button>
+            </div>
+
+            <button class="retry-button" id="retryButton" type="button" hidden>
+              Retry camera
+            </button>
+
+            <p class="capture-hint" id="captureHint">Camera preview is active</p>
+            <div class="invite-panel" id="invitePanel" hidden>
+              <p>Participant A’s photographs are ready.</p>
+              <input id="inviteLink" type="text" readonly aria-label="Participant B invitation link" />
+              <button class="confirm-button" id="copyInviteButton" type="button">Copy invitation link</button>
+            </div>
+          </div>
+        </aside>
+      </section>
+
+      <footer class="bottombar">
+        <span id="frameStatus">FRAME 1 OF 4</span>
+        <button class="export-button" id="exportButton" type="button" disabled>
+          Export photo strip
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M5 21h14"/></svg>
+        </button>
+      </footer>
+    </main>
+
+    <video id="cameraVideo" autoplay muted playsinline hidden></video>
+    <canvas id="captureCanvas" hidden></canvas>
+
+    <script src="app.js"></script>
+  </body>
+</html>
