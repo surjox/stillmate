@@ -5,12 +5,19 @@ import {
   applyLocalPhotoConfirmation,
   canStartCountdown,
   calculateExportLayout,
+  createFrameModels,
   createUploadCoordinator,
   encodeJpegCanvas,
+  getCanvasFilter,
+  getCoverCrop,
+  getImageFilterForSource,
+  getParticipantPhotoFilter,
   getStableOperationId,
   isUploadContextCurrent,
   isSessionSnapshotCurrent,
   isUsableVideoFrame,
+  normalizeFrameCount,
+  supportedFrameCounts,
   waitForUsableVideoFrame,
 } from "../../../capture-workflow.js";
 
@@ -50,6 +57,16 @@ function makeJpegCanvas() {
     toDataURL: () => "data:image/jpeg;base64,/9j/2Q==",
   };
 }
+
+test("frame selection supports every configured session size", () => {
+  for (const frameCount of supportedFrameCounts) {
+    assert.equal(normalizeFrameCount(String(frameCount)), frameCount);
+    assert.equal(createFrameModels(frameCount).length, frameCount);
+  }
+  for (const invalid of [0, 1, 7, 2.5, "invalid"]) {
+    assert.throws(() => normalizeFrameCount(invalid), /2 and 6/);
+  }
+});
 
 test("A and B can submit consecutive frames with distinct operation IDs", async () => {
   const storage = makeStorage();
@@ -128,6 +145,30 @@ test("failed upload retries retain the original operation, image, and filter", a
   });
   assert.equal(attempts, 2);
   assert.deepEqual(request, { operationId, image: "same-image", filter: "warm" });
+});
+
+test("operation IDs remain stable for an in-tab retry when session storage is unavailable", () => {
+  const frame = {};
+  const unavailableStorage = {
+    getItem() { throw new Error("storage blocked"); },
+    setItem() { throw new Error("storage blocked"); },
+  };
+  let created = 0;
+  const first = getStableOperationId(
+    frame,
+    "stillmate-upload:s:A:1",
+    unavailableStorage,
+    () => `op-${++created}`,
+  );
+  const retry = getStableOperationId(
+    frame,
+    "stillmate-upload:s:A:1",
+    unavailableStorage,
+    () => `op-${++created}`,
+  );
+  assert.equal(first, retry);
+  assert.equal(created, 1);
+  assert.equal(frame.operationStorageUnavailable, true);
 });
 
 test("duplicate confirmation shares one in-flight upload", async () => {
@@ -210,6 +251,36 @@ test("empty or invalid canvas output is rejected", () => {
   assert.equal(encodeJpegCanvas(makeJpegCanvas()), "data:image/jpeg;base64,/9j/2Q==");
 });
 
+test("portrait and landscape cameras use the same centered square crop", () => {
+  assert.deepEqual(getCoverCrop(720, 1280), {
+    sx: 0,
+    sy: 280,
+    sw: 720,
+    sh: 720,
+  });
+  assert.deepEqual(getCoverCrop(1920, 1080), {
+    sx: 420,
+    sy: 0,
+    sw: 1080,
+    sh: 1080,
+  });
+  assert.throws(() => getCoverCrop(0, 1080), /positive/);
+});
+
+test("participant filter state and export filters stay independent", () => {
+  const frame = {
+    filterA: "warm",
+    filterB: "mono",
+    uploadFilterA: "warm",
+    uploadFilterB: "mono",
+  };
+  assert.equal(getParticipantPhotoFilter(frame, "A"), "warm");
+  assert.equal(getParticipantPhotoFilter(frame, "B"), "mono");
+  assert.equal(getImageFilterForSource("warm", true, "warm"), "warm");
+  assert.equal(getImageFilterForSource("warm", false, "warm"), "natural");
+  assert.equal(getCanvasFilter("mono"), "grayscale(1) contrast(1.08)");
+});
+
 test("export canvas stays high resolution within the pixel budget", () => {
   const fourFrameLayout = calculateExportLayout(4, "classic", 14_000_000);
   const sixFrameLayout = calculateExportLayout(6, "classic", 14_000_000);
@@ -234,15 +305,12 @@ test("participant square capture uses the local camera without remote-photo retr
   const dataUrl = captureParticipantSquare(
     canvas,
     video,
-    "natural",
-    (...args) => calls.push(["draw", ...args.slice(1)]),
-    (...args) => calls.push(["filter", ...args.slice(1)])
+    (...args) => calls.push(["draw", ...args.slice(1)])
   );
   assert.equal(dataUrl, "data:image/jpeg;base64,/9j/2Q==");
   assert.equal(canvas.width, 480);
   assert.equal(canvas.height, 480);
   assert.deepEqual(calls, [
     ["draw", video, 0, 0, 480, 480],
-    ["filter", "natural", 0, 0, 480, 480],
   ]);
 });

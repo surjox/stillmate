@@ -249,7 +249,7 @@ async function listPhotos(
 ) {
   const { data: photos, error } = await admin
     .from("stillmate_photos")
-    .select("id, participant, frame_number, storage_path, filter, mime_type, byte_size, submitted_at")
+    .select("id, participant, frame_number, storage_path, filter, display_filter, source_is_unfiltered, mime_type, byte_size, submitted_at")
     .eq("session_id", sessionId)
     .eq("status", "submitted")
     .order("frame_number", { ascending: true });
@@ -257,7 +257,12 @@ async function listPhotos(
 
   const signedPhotos = await Promise.all((photos || []).map(async (photo) => {
     if (knownPhotoIds.has(photo.id) && !refreshPhotoUrls) {
-      return { ...photo, signed_url: null };
+      return {
+        ...photo,
+        filter: photo.display_filter || photo.filter,
+        upload_filter: photo.filter,
+        signed_url: null,
+      };
     }
     const { data, error: signedError } = await admin.storage
       .from(bucket)
@@ -265,7 +270,12 @@ async function listPhotos(
     if (signedError || !data?.signedUrl) {
       throw new Error("Could not authorize a stored photograph.");
     }
-    return { ...photo, signed_url: data.signedUrl };
+    return {
+      ...photo,
+      filter: photo.display_filter || photo.filter,
+      upload_filter: photo.filter,
+      signed_url: data.signedUrl,
+    };
   }));
   return signedPhotos;
 }
@@ -415,6 +425,37 @@ Deno.serve(async (request) => {
       });
     }
 
+    if (action === "update-photo-filter") {
+      const frameNumber = Number(body.frameNumber);
+      const filter = body.filter;
+      if (!Number.isInteger(frameNumber) || frameNumber < 1 || frameNumber > session.frame_count) {
+        throw new ApiError("Invalid frame number.", 400);
+      }
+      if (!isFilter(filter)) throw new ApiError("Invalid photograph filter.", 400);
+
+      const { data: photo, error: updateError } = await admin
+        .from("stillmate_photos")
+        .update({ display_filter: filter })
+        .eq("session_id", session.id)
+        .eq("participant", participant)
+        .eq("frame_number", frameNumber)
+        .eq("status", "submitted")
+        .select("id, filter, display_filter, source_is_unfiltered")
+        .maybeSingle();
+      if (updateError) throw new Error("Could not save the photograph filter.");
+      if (!photo) throw new ApiError("Your submitted photograph was not found.", 404);
+      await readSessionState(session.id);
+
+      return response({
+        updated: true,
+        frameNumber,
+        participant,
+        filter: photo.display_filter || photo.filter,
+        upload_filter: photo.filter,
+        source_is_unfiltered: photo.source_is_unfiltered,
+      });
+    }
+
     if (action === "submit-photo") {
       const frameNumber = Number(body.frameNumber);
       const operationId = String(body.operationId || "");
@@ -472,7 +513,8 @@ Deno.serve(async (request) => {
       }
 
       const existing = (participantPhotos || []).find((photo) => photo.frame_number === frameNumber);
-      const storagePath = `${session.id}/${participant}/frame-${String(frameNumber).padStart(2, "0")}.jpg`;
+      const storagePath = existing?.storage_path ||
+        `${session.id}/${participant}/frame-${String(frameNumber).padStart(2, "0")}.jpg`;
       let photoId: string;
 
       if (existing) {
@@ -526,6 +568,7 @@ Deno.serve(async (request) => {
             operation_id: operationId,
             content_hash: contentHash,
             filter,
+            source_is_unfiltered: true,
             mime_type: "image/jpeg",
             byte_size: bytes.byteLength,
             status: "uploading",
@@ -578,6 +621,10 @@ Deno.serve(async (request) => {
         throw new Error("The photo uploaded but could not be finalized. Retry the original confirmation.");
       }
       if (finalization === "expired") {
+        const { error: removeError } = await admin.storage.from(bucket).remove([storagePath]);
+        if (removeError) {
+          throw new Error("The session expired during upload and its unsubmitted image could not be removed; scheduled cleanup will retry.");
+        }
         throw new ApiError("This session expired during upload; the photograph was not submitted.", 410);
       }
       if (finalization !== "finalized" && finalization !== "already_submitted") {

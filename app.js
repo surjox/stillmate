@@ -2,13 +2,19 @@ import { createClient } from "@supabase/supabase-js";
 import {
   captureParticipantSquare,
   calculateExportLayout,
+  createFrameModels,
   createUploadCoordinator,
+  getCanvasFilter,
+  getCoverCrop,
+  getImageFilterForSource,
+  getParticipantPhotoFilter,
   getStableOperationId,
   isSessionSnapshotCurrent,
   isUploadContextCurrent,
   applyLocalPhotoConfirmation,
   canStartCountdown,
   isUsableVideoFrame,
+  normalizeFrameCount,
   waitForUsableVideoFrame,
 } from "./capture-workflow.js";
 
@@ -24,6 +30,7 @@ const supabase = supabaseUrl && supabasePublicKey
 const framesEl = document.getElementById("frames");
 const photoStripEl = document.getElementById("photoStrip");
 const stripColumnEl = document.querySelector(".strip-column");
+const rightControls = document.querySelector(".right-controls");
 const videoEl = document.getElementById("cameraVideo");
 const canvasEl = document.getElementById("captureCanvas");
 const captureButton = document.getElementById("captureButton");
@@ -48,8 +55,27 @@ const themeToggle = document.getElementById("themeToggle");
 const captionInput = document.getElementById("captionInput");
 const captionPreview = document.getElementById("captionPreview");
 const showTimestampToggle = document.getElementById("showTimestamp");
+const cameraWorkflow = document.getElementById("cameraWorkflow");
+const sessionWorkflow = document.getElementById("sessionWorkflow");
+const sessionMessage = document.getElementById("sessionMessage");
+const startSessionButton = document.getElementById("startSessionButton");
+const cancelNewSessionButton = document.getElementById("cancelNewSessionButton");
+const startNewSessionButton = document.getElementById("startNewSessionButton");
+const photoEditorDialog = document.getElementById("photoEditorDialog");
+const editorTitle = document.getElementById("editorTitle");
+const editorDescription = document.getElementById("editorDescription");
+const editorImage = document.getElementById("editorImage");
+const editorFilterList = document.getElementById("editorFilterList");
+const editorStatus = document.getElementById("editorStatus");
+const editorApplyButton = document.getElementById("editorApplyButton");
+const editorCancelButton = document.getElementById("editorCancelButton");
+const editorCloseButton = document.getElementById("editorCloseButton");
 
-let frameCount = 4;
+let frameCount = normalizeFrameCount(frameCountSelect.value);
+const defaultFrameCount = normalizeFrameCount(
+  frameCountSelect.querySelector("option[selected]")?.value || frameCountSelect.value,
+);
+let pendingFrameCount = frameCount;
 let mode = "classic";
 let participant = "A";
 let selectedFilter = "natural";
@@ -74,13 +100,27 @@ let queuedReloadStartsCamera = false;
 let localStateRevision = 0;
 let cameraGeneration = 0;
 let cameraReady = false;
+let cameraStarting = false;
+let collaborationStage = "classic";
+let sessionStartPending = false;
+let sessionSyncFailed = false;
+let sessionCreationError = "";
+let collaborationStageBeforeSetup = "completed";
+let editingFrameIndex = -1;
+let editingFilter = "natural";
+let editingParticipant = null;
+let editingSourceIsUnfiltered = true;
+let editingUploadFilter = "natural";
+let editorSaving = false;
 const uploadCoordinator = createUploadCoordinator();
+let mobileDockObserver = null;
 
 const urlParams = new URLSearchParams(window.location.search);
 const fragmentParams = new URLSearchParams(window.location.hash.slice(1));
 sessionId = fragmentParams.get("session") || urlParams.get("session");
 participantToken = fragmentParams.get("token") || urlParams.get("token");
 mode = sessionId && participantToken ? "collab" : mode;
+collaborationStage = mode === "collab" ? "loading" : "classic";
 frameCountSelect.disabled = mode === "collab";
 
 setSessionTimestamp(sessionTimestamp);
@@ -157,23 +197,25 @@ showTimestampToggle.addEventListener("change", () => {
   photoStripEl.classList.toggle("no-timestamp", !showTimestampToggle.checked);
 });
 
+function updateMobileDockSpace() {
+  if (!window.matchMedia("(max-width: 760px)").matches) {
+    document.documentElement.style.removeProperty("--mobile-dock-space");
+    return;
+  }
+  const dockHeight = Math.ceil(rightControls.getBoundingClientRect().height);
+  document.documentElement.style.setProperty("--mobile-dock-space", `${dockHeight}px`);
+}
+
+if ("ResizeObserver" in window) {
+  mobileDockObserver = new ResizeObserver(updateMobileDockSpace);
+  mobileDockObserver.observe(rightControls);
+} else {
+  window.addEventListener("resize", updateMobileDockSpace);
+}
+updateMobileDockSpace();
+
 function makeFrames() {
-  frames = Array.from({ length: frameCount }, (_, index) => ({
-    index,
-    state: "empty",
-    dataUrl: null,
-    reviewDataUrl: null,
-    dataA: null,
-    dataB: null,
-    participantAPhoto: null,
-    participantBPhoto: null,
-    filter: "natural",
-    pendingFilter: null,
-    pendingOperationId: null,
-    uploadAttempted: false,
-    uploading: false,
-    error: null
-  }));
+  frames = createFrameModels(frameCount);
   participantAFrameIndex = 0;
   participantBFrameIndex = 0;
   collabSessionStatus = "participant_a_capturing";
@@ -182,6 +224,14 @@ function makeFrames() {
     frames[activeIndex].state = "active";
     frames[activeIndex].filter = selectedFilter;
   }
+}
+
+function ensureActiveFrameVisible(index = activeIndex) {
+  if (!window.matchMedia("(max-width: 760px)").matches || index < 0) return;
+  requestAnimationFrame(() => {
+    framesEl.querySelector(`.frame[data-index="${index}"]`)
+      ?.scrollIntoView({ block: "center", behavior: "auto" });
+  });
 }
 
 function markLocalStateChange() {
@@ -215,6 +265,7 @@ function setCameraStatus(status) {
 function stopCamera() {
   cameraGeneration += 1;
   cameraReady = false;
+  cameraStarting = false;
   if (stream) {
     stream.getTracks().forEach(track => track.stop());
     stream = null;
@@ -243,11 +294,14 @@ function showInvitePanel() {
   captureHint.textContent = "Waiting for Participant B";
 }
 
-async function invokePhotoApi(body) {
+async function invokePhotoApi(body, { timeout = 20_000 } = {}) {
   if (!supabase) {
     throw new Error("Together, Apart needs VITE_SUPABASE_URL and VITE_SUPABASE_PUBLISHABLE_KEY configured.");
   }
-  const { data, error } = await supabase.functions.invoke("stillmate-photos", { body });
+  const { data, error } = await supabase.functions.invoke("stillmate-photos", {
+    body,
+    timeout: body.action === "submit-photo" ? 90_000 : timeout,
+  });
   if (error) {
     let responseBody = null;
     if (error.context?.json) {
@@ -257,7 +311,15 @@ async function invokePhotoApi(body) {
         responseBody = null;
       }
     }
-    throw new Error(responseBody?.error || error.message || "Supabase request failed.");
+    const timedOut = error.context?.name === "AbortError" ||
+      error.context?.name === "TimeoutError";
+    const message = timedOut
+      ? "The request timed out. Retry the same action; its operation is safe to repeat."
+      : responseBody?.error || error.message || "Supabase request failed.";
+    const apiError = new Error(message);
+    apiError.status = error.context?.status || error.response?.status || 0;
+    apiError.retryAfterSeconds = Number(error.context?.headers?.get?.("Retry-After")) || 0;
+    throw apiError;
   }
   if (data?.error) throw new Error(data.error);
   return data;
@@ -271,16 +333,53 @@ function setSessionLink(session, token) {
 }
 
 async function createCollaborativeSession() {
+  const requestedFrameCount = normalizeFrameCount(frameCountSelect.value);
   const created = await invokePhotoApi({
     action: "create-session",
-    frameCount
+    frameCount: requestedFrameCount,
   });
+  if (created.frameCount !== requestedFrameCount ||
+      typeof created.sessionId !== "string" ||
+      !/^[a-f0-9]{64}$/i.test(created.token || "") ||
+      !/^[a-f0-9]{64}$/i.test(created.invitationToken || "")) {
+    throw new Error("The new session response was incomplete. The previous strip was kept.");
+  }
+
+  const previousSessionId = sessionId;
+  stopSessionPolling();
+  clearInterval(countdownTimer);
+  stopCamera();
   sessionId = created.sessionId;
   participantToken = created.token;
   invitationToken = created.invitationToken;
   participant = "A";
-  sessionStorage.setItem(`stillmate-invite:${sessionId}`, invitationToken);
+  frameCount = requestedFrameCount;
+  frameCountSelect.value = String(frameCount);
+  frameCountSelect.disabled = true;
+  selectedFilter = "natural";
+  activeIndex = -1;
+  collaborationStage = "loading";
+  sessionSyncFailed = false;
+  sessionStartPending = false;
+  if (previousSessionId && previousSessionId !== sessionId) {
+    try {
+      sessionStorage.removeItem(`stillmate-invite:${previousSessionId}`);
+    } catch {
+      captureHint.textContent = "The previous invitation could not be cleared from this browser.";
+    }
+  }
+  try {
+    sessionStorage.setItem(`stillmate-invite:${sessionId}`, invitationToken);
+  } catch {
+    captureHint.textContent = "Session created. Keep the invitation link open so it can be shared.";
+  }
   setSessionLink(sessionId, participantToken);
+  setSessionTimestamp(created.createdAt || new Date().toISOString());
+  sessionSeconds = 0;
+  sessionTime.textContent = "00:00";
+  startSessionTimer();
+  makeFrames();
+  render();
   await loadCollaborativeSession();
   subscribeToCollaborativeSession();
 }
@@ -298,6 +397,7 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
     const requestToken = participantToken;
     const revisionAtStart = localStateRevision;
     const previousFrames = frames;
+    const previousActiveIndex = activeIndex;
     const refreshPhotoUrls = Date.now() - lastPhotoUrlRefreshAt >= 4 * 60 * 1000;
     const localTransient = activeIndex >= 0 &&
       ["review", "countdown", "error"].includes(frames[activeIndex]?.state)
@@ -318,27 +418,31 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
       queuedReloadStartsCamera ||= startCameraAfter;
       return;
     }
+    sessionSyncFailed = false;
     if (refreshPhotoUrls) lastPhotoUrlRefreshAt = Date.now();
     participant = result.participant;
     if (result.createdAt) setSessionTimestamp(result.createdAt);
-    frameCount = result.frameCount;
+    frameCount = normalizeFrameCount(result.frameCount);
     frameCountSelect.value = String(frameCount);
     frameCountSelect.disabled = true;
     collabSessionStatus = result.status;
     participantAFrameIndex = 0;
     participantBFrameIndex = 0;
 
-    const photosByFrame = Array.from({ length: frameCount }, () => ({}));
+    const photosByFrame = createFrameModels(frameCount);
     for (const photo of result.photos) {
       const frame = photosByFrame[photo.frame_number - 1];
       if (!frame) continue;
-      frame.filter = photo.filter;
       const property = photo.participant === "A" ? "participantAPhoto" : "participantBPhoto";
       const idProperty = photo.participant === "A" ? "participantAPhotoId" : "participantBPhotoId";
+      const suffix = photo.participant === "A" ? "A" : "B";
       const previous = previousFrames[photo.frame_number - 1];
       const cachedUrl = previous?.[idProperty] === photo.id ? previous[property] : null;
       frame[property] = photo.signed_url || cachedUrl;
       frame[idProperty] = photo.id;
+      frame[`filter${suffix}`] = photo.filter || "natural";
+      frame[`uploadFilter${suffix}`] = photo.upload_filter || photo.filter || "natural";
+      frame[`sourceIsUnfiltered${suffix}`] = photo.source_is_unfiltered === true;
       if (!frame[property]) throw new Error("A stored photograph is missing its authorized image URL.");
     }
 
@@ -348,6 +452,7 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
       if (photoA) participantAFrameIndex += 1;
       if (photoB) participantBFrameIndex += 1;
       return {
+        ...photoFrame,
         index,
         state: "empty",
         dataUrl: null,
@@ -358,7 +463,6 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
         participantBPhoto: photoB,
         participantAPhotoId: photoFrame.participantAPhotoId || null,
         participantBPhotoId: photoFrame.participantBPhotoId || null,
-        filter: photoFrame.filter || "natural",
         error: null
       };
     });
@@ -375,6 +479,18 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
           reviewDataUrl: restored.reviewDataUrl,
           pendingA: restored.pendingA,
           pendingB: restored.pendingB,
+          filterA: participant === "A"
+            ? restored.pendingFilter || restored.filterA
+            : currentFrame.filterA,
+          filterB: participant === "B"
+            ? restored.pendingFilter || restored.filterB
+            : currentFrame.filterB,
+          sourceIsUnfilteredA: participant === "A"
+            ? true
+            : currentFrame.sourceIsUnfilteredA,
+          sourceIsUnfilteredB: participant === "B"
+            ? true
+            : currentFrame.sourceIsUnfilteredB,
           pendingFilter: restored.pendingFilter,
           pendingOperationId: restored.pendingOperationId,
           uploadAttempted: restored.uploadAttempted,
@@ -398,51 +514,63 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
     } else if (restoredTransient && localTransient.state === "error") {
       captureHint.textContent = localTransient.frame.error || "Camera unavailable";
     } else if (participant === "A") {
-      if (participantAFrameIndex >= frameCount ||
-          collabSessionStatus === "waiting_for_participant_b" ||
-          collabSessionStatus === "participant_b_capturing" ||
-          collabSessionStatus === "completed") {
+      if (participantAFrameIndex >= frameCount) {
         collabSessionStatus = participantBFrameIndex >= frameCount
           ? "completed"
           : "waiting_for_participant_b";
+        collaborationStage = participantBFrameIndex >= frameCount ? "completed" : "waiting_for_b";
         activeIndex = -1;
-        invitationToken = sessionStorage.getItem(`stillmate-invite:${sessionId}`);
+        if (!invitationToken) {
+          try {
+            invitationToken = sessionStorage.getItem(`stillmate-invite:${sessionId}`);
+          } catch {
+            invitationToken = null;
+          }
+        }
         showInvitePanel();
         if (collabSessionStatus === "completed") captureHint.textContent = "Strip complete";
       } else {
         activeIndex = frames.findIndex(frame => !frame.participantAPhoto);
         collabSessionStatus = "participant_a_capturing";
+        collaborationStage = "capturing";
       }
-    } else if (collabSessionStatus === "waiting_for_participant_b" ||
-        collabSessionStatus === "participant_b_capturing" ||
-        collabSessionStatus === "completed") {
-      if (participantBFrameIndex >= frameCount) {
-        collabSessionStatus = "completed";
-        activeIndex = -1;
-        captureHint.textContent = "Strip complete";
-      } else {
-        collabSessionStatus = "participant_b_capturing";
-        activeIndex = frames.findIndex(frame => !frame.participantBPhoto);
-      }
-    } else {
+    } else if (participantAFrameIndex < frameCount) {
+      collaborationStage = "waiting_for_a";
       activeIndex = -1;
       captureHint.textContent = "Waiting for Participant A";
+    } else if (participantBFrameIndex >= frameCount) {
+      collabSessionStatus = "completed";
+      collaborationStage = "completed";
+      activeIndex = -1;
+      captureHint.textContent = "Strip complete";
+    } else {
+      collabSessionStatus = "participant_b_capturing";
+      collaborationStage = "capturing";
+      activeIndex = frames.findIndex(frame => !frame.participantBPhoto);
     }
 
     if (activeIndex >= 0) {
       if (!restoredTransient) {
         frames[activeIndex].state = "active";
+        frames[activeIndex][`filter${participant}`] = selectedFilter;
         captureHint.textContent = "Camera preview is active";
       }
+    }
+    if (restoredTransient) {
+      collaborationStage = "capturing";
     }
     sessionLabel.textContent = "TOGETHER, APART";
     render();
 
-    if (startCameraAfter && activeIndex >= 0 && frames[activeIndex].state === "active" && !cameraReady) void startCamera();
+    if (activeIndex >= 0 && frames[activeIndex].state === "active" && !cameraReady && !cameraStarting) {
+      void startCamera();
+    }
     else if (activeIndex < 0 && stream) stopCamera();
+    if (activeIndex >= 0 && activeIndex !== previousActiveIndex) ensureActiveFrameVisible(activeIndex);
   } catch (error) {
     captureHint.textContent = `Session unavailable: ${error.message}`;
     if (error.message.toLowerCase().includes("expired")) stopSessionPolling();
+    sessionSyncFailed = true;
     retrySessionButton.hidden = false;
     render();
   } finally {
@@ -471,8 +599,9 @@ async function startCamera() {
     return;
   }
 
-  if (cameraReady) return;
+  if (cameraReady || cameraStarting) return;
   const generation = ++cameraGeneration;
+  cameraStarting = true;
   cameraReady = false;
   captureButton.disabled = true;
   try {
@@ -522,6 +651,8 @@ async function startCamera() {
     setFrameError(error.name === "NotAllowedError"
       ? "Camera access was not allowed."
       : error.message || "A camera could not be started.");
+  } finally {
+    if (generation === cameraGeneration) cameraStarting = false;
   }
 }
 
@@ -568,8 +699,39 @@ function makeCameraPreview(filter) {
   videoEl.hidden = false;
   videoEl.muted = true;
   videoEl.playsInline = true;
-  videoEl.className = `camera-preview filter-${filter}`;
+  videoEl.className = `camera-preview filter-${filter}${cameraReady && isUsableVideoFrame(videoEl) ? "" : " camera-pending"}`;
   return videoEl;
+}
+
+function makeCameraLoading() {
+  const loading = document.createElement("div");
+  loading.className = "camera-loading";
+  loading.textContent = "Connecting camera";
+  return loading;
+}
+
+function getParticipantImageFilter(frame, side) {
+  return getImageFilterForSource(
+    frame[`filter${side}`] || "natural",
+    frame[`sourceIsUnfiltered${side}`] === true,
+    frame[`uploadFilter${side}`] || "natural",
+  );
+}
+
+function appendFrameEditButton(frameEl, frameIndex, participantToEdit = null) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "frame-edit-button";
+  button.textContent = "Edit";
+  button.setAttribute(
+    "aria-label",
+    `Edit filter for frame ${frameIndex + 1}${participantToEdit ? `, Participant ${participantToEdit}` : ""}`,
+  );
+  button.addEventListener("click", event => {
+    event.stopPropagation();
+    openPhotoEditor(frameIndex, participantToEdit);
+  });
+  frameEl.appendChild(button);
 }
 
 function render() {
@@ -579,18 +741,21 @@ function render() {
 
   frames.forEach((frame, index) => {
     const frameEl = document.createElement("div");
-    frameEl.className = `frame ${frame.state}`;
+    const hasPhotoA = Boolean(frame.participantAPhoto || frame.dataA);
+    const hasPhotoB = Boolean(frame.participantBPhoto || frame.dataB);
+    const visuallyCompleted = mode === "collab" && hasPhotoA && hasPhotoB;
+    frameEl.className = `frame ${visuallyCompleted ? "completed" : frame.state}`;
+    if (mode === "collab" && (hasPhotoA || hasPhotoB)) frameEl.classList.add("has-photo");
     frameEl.dataset.index = String(index);
 
     if (mode === "classic") {
       if (frame.state === "active" || frame.state === "countdown") {
         frameEl.appendChild(makeCameraPreview(frame.filter));
+        if (!cameraReady || !isUsableVideoFrame(videoEl)) frameEl.appendChild(makeCameraLoading());
       } else if (frame.state === "review") {
         frameEl.appendChild(makeImage(frame.reviewDataUrl, `Review photograph ${index + 1}`, frame.filter, "review-image"));
       } else if (frame.state === "completed") {
         frameEl.appendChild(makeImage(frame.dataUrl, `Completed photograph ${index + 1}`, frame.filter, "completed-image"));
-        frameEl.className += " clickable";
-        frameEl.title = "Click to edit this frame's filter";
       } else if (frame.state === "error") {
         frameEl.appendChild(makeError(frame.error));
       }
@@ -603,6 +768,13 @@ function render() {
     number.textContent = String(index + 1).padStart(2, "0");
     frameEl.appendChild(number);
 
+    if (mode === "classic" && frame.state === "completed") {
+      appendFrameEditButton(frameEl, index);
+    } else if (mode === "collab") {
+      const ownPhoto = participant === "A" ? hasPhotoA : hasPhotoB;
+      if (ownPhoto) appendFrameEditButton(frameEl, index, participant);
+    }
+
     if (frame.state === "countdown" && mode === "classic") {
       const countdown = document.createElement("div");
       countdown.className = "countdown-overlay";
@@ -610,9 +782,6 @@ function render() {
       frameEl.appendChild(countdown);
     }
 
-    frameEl.addEventListener("click", () => {
-      if (frame.state === "completed") editCompletedFrame(index);
-    });
     framesEl.appendChild(frameEl);
   });
 
@@ -669,56 +838,82 @@ function renderCollaborativeFrame(frameEl, frame) {
 
   const photoA = frame.participantAPhoto || frame.dataA;
   const photoB = frame.participantBPhoto || frame.dataB;
+  const filterA = getParticipantImageFilter(frame, "A");
+  const filterB = getParticipantImageFilter(frame, "B");
 
   if (frame.state === "completed" || (photoA && photoB)) {
     frame.participantAPhoto = photoA;
     frame.participantBPhoto = photoB;
-    left.appendChild(makeImage(photoA, "Participant A photograph", frame.filter, "completed-image"));
-    right.appendChild(makeImage(photoB, "Participant B photograph", frame.filter, "completed-image"));
+    left.appendChild(makeImage(photoA, "Participant A photograph", filterA, "completed-image"));
+    right.appendChild(makeImage(photoB, "Participant B photograph", filterB, "completed-image"));
   } else if (frame.state === "review") {
     if (participant === "A") {
-      left.appendChild(makeImage(frame.pendingA || frame.reviewDataUrl, "Participant A review", frame.filter, "review-image"));
+      left.appendChild(makeImage(
+        frame.pendingA || frame.reviewDataUrl,
+        "Participant A review",
+        frame.pendingFilter || frame.filterA,
+        "review-image",
+      ));
       right.className += " placeholder-half";
       right.innerHTML = "<span>Participant B<br>waiting</span>";
     } else {
-      if (photoA) left.appendChild(makeImage(photoA, "Participant A photograph", frame.filter, "completed-image"));
+      if (photoA) left.appendChild(makeImage(photoA, "Participant A photograph", filterA, "completed-image"));
       else {
         left.className += " placeholder-half";
         left.innerHTML = "<span>Participant A<br>waiting</span>";
       }
-      right.appendChild(makeImage(frame.pendingB || frame.reviewDataUrl, "Participant B review", frame.filter, "review-image"));
+      right.appendChild(makeImage(
+        frame.pendingB || frame.reviewDataUrl,
+        "Participant B review",
+        frame.pendingFilter || frame.filterB,
+        "review-image",
+      ));
     }
   } else if (frame.state === "active" || frame.state === "countdown") {
     if (participant === "A") {
       left.className += " video-mirrored";
-      left.appendChild(makeCameraPreview(frame.filter));
+      left.appendChild(makeCameraPreview(frame.filterA || selectedFilter));
+      if (!cameraReady || !isUsableVideoFrame(videoEl)) left.appendChild(makeCameraLoading());
       right.className += " placeholder-half";
       right.innerHTML = "<span>Participant B<br>waiting</span>";
       if (frame.state === "countdown") appendCountdown(left);
     } else {
       if (photoA) {
-        left.appendChild(makeImage(photoA, "Participant A photograph", frame.filter, "completed-image"));
+        left.appendChild(makeImage(photoA, "Participant A photograph", filterA, "completed-image"));
       } else {
         left.className += " placeholder-half";
         left.innerHTML = "<span>Participant A<br>waiting</span>";
       }
       right.className += " video-mirrored";
-      right.appendChild(makeCameraPreview(frame.filter));
+      right.appendChild(makeCameraPreview(frame.filterB || selectedFilter));
+      if (!cameraReady || !isUsableVideoFrame(videoEl)) right.appendChild(makeCameraLoading());
       if (frame.state === "countdown") appendCountdown(right);
     }
   } else if (frame.state === "empty") {
     if (photoA) {
-      left.appendChild(makeImage(photoA, "Participant A photograph", frame.filter, "completed-image"));
+      left.appendChild(makeImage(photoA, "Participant A photograph", filterA, "completed-image"));
     } else {
       left.className += " placeholder-half";
     }
     if (photoB) {
-      right.appendChild(makeImage(photoB, "Participant B photograph", frame.filter, "completed-image"));
+      right.appendChild(makeImage(photoB, "Participant B photograph", filterB, "completed-image"));
     } else {
       right.className += " placeholder-half";
     }
   } else if (frame.state === "error") {
-    frameEl.appendChild(makeError(frame.error));
+    if (participant === "A") {
+      left.appendChild(makeError(frame.error));
+      right.className += " placeholder-half";
+      right.innerHTML = "<span>Participant B<br>waiting</span>";
+    } else {
+      if (photoA) {
+        left.appendChild(makeImage(photoA, "Participant A photograph", filterA, "completed-image"));
+      } else {
+        left.className += " placeholder-half";
+        left.innerHTML = "<span>Participant A<br>waiting</span>";
+      }
+      right.appendChild(makeError(frame.error));
+    }
   }
 
   split.append(left, right);
@@ -727,10 +922,76 @@ function renderCollaborativeFrame(frameEl, frame) {
 
 function updateChrome() {
   const frame = getActiveFrame();
-  const completedCount = mode === "collab"
-    ? frames.filter(item => item.participantAPhoto && item.participantBPhoto).length
-    : frames.filter(item => item.state === "completed").length;
-  frameStatus.textContent = activeIndex >= 0 ? `FRAME ${activeIndex + 1} OF ${frameCount}` : "STRIP COMPLETE";
+  const classicComplete = mode === "classic" &&
+    frames.length === frameCount &&
+    frames.every(item => item.state === "completed");
+  const participantAComplete = participantAFrameIndex === frameCount;
+  const collaborativeComplete = participantAComplete && participantBFrameIndex === frameCount;
+  const canExport = classicComplete ||
+    (mode === "collab" && participantAComplete &&
+      (participant === "A" || collaborativeComplete));
+  const setup = mode === "collab" && collaborationStage === "setup";
+  const loading = mode === "collab" && collaborationStage === "loading";
+  const waiting = mode === "collab" &&
+    (collaborationStage === "waiting_for_a" || collaborationStage === "waiting_for_b");
+  const complete = mode === "collab" && collaborationStage === "completed";
+  const showSessionWorkflow = setup || loading || waiting || complete || classicComplete;
+  sessionWorkflow.hidden = !showSessionWorkflow;
+  cameraWorkflow.hidden = mode === "collab"
+    ? collaborationStage !== "capturing"
+    : activeIndex < 0;
+  frameCountSelect.disabled = mode === "collab" && !setup;
+
+  if (setup) {
+    sessionMessage.textContent = sessionCreationError
+      ? `Could not create session: ${sessionCreationError} Your existing strip is unchanged.`
+      : sessionId
+        ? `Choose ${pendingFrameCount} frames for a new session. Your completed strip remains available until creation succeeds.`
+        : `Choose ${pendingFrameCount} frames. Both participants will capture the same number.`;
+  } else if (loading) {
+    sessionMessage.textContent = sessionStartPending
+      ? "Creating your new private session…"
+      : sessionSyncFailed
+        ? captureHint.textContent
+        : "Loading the shared session…";
+  } else if (collaborationStage === "waiting_for_a") {
+    sessionMessage.textContent = "Waiting for Participant A to finish the selected frames.";
+  } else if (collaborationStage === "waiting_for_b") {
+    sessionMessage.textContent = "Your photos are ready. Share the invitation link; the export action is below it.";
+  } else if (complete) {
+    sessionMessage.textContent = `Together, Apart is complete — ${frameCount} frames from each participant.`;
+  } else if (classicComplete) {
+    sessionMessage.textContent = "Your photostrip is ready to export or edit.";
+  }
+
+  startSessionButton.hidden = !setup;
+  startSessionButton.disabled = sessionStartPending;
+  startSessionButton.textContent = sessionId ? "Create New Session" : "Start Session";
+  cancelNewSessionButton.hidden = !(setup && sessionId &&
+    (collabSessionStatus === "completed" || collabSessionStatus === "waiting_for_participant_b"));
+  retrySessionButton.hidden = !(loading && sessionSyncFailed);
+  startNewSessionButton.hidden = !(complete ||
+    (waiting && collaborationStage === "waiting_for_b" && participant === "A"));
+  invitePanel.hidden = !(mode === "collab" &&
+    collaborationStage === "waiting_for_b" &&
+    participant === "A" &&
+    Boolean(invitationToken));
+  exportButton.hidden = !canExport;
+  exportButton.disabled = !canExport;
+
+  if (setup) {
+    frameStatus.textContent = `${pendingFrameCount} FRAMES SELECTED`;
+  } else if (activeIndex >= 0) {
+    frameStatus.textContent = `FRAME ${activeIndex + 1} OF ${frameCount}`;
+  } else if (complete || classicComplete) {
+    frameStatus.textContent = "STRIP COMPLETE";
+  } else if (collaborationStage === "waiting_for_a" || collaborationStage === "waiting_for_b") {
+    frameStatus.textContent = collaborationStage === "waiting_for_b"
+      ? "WAITING FOR PARTICIPANT B"
+      : "WAITING FOR PARTICIPANT A";
+  } else {
+    frameStatus.textContent = "LOADING SESSION";
+  }
   stepCount.textContent = `${String(activeIndex >= 0 ? activeIndex + 1 : frameCount).padStart(2, "0")} / ${String(frameCount).padStart(2, "0")}`;
 
   if (frame?.state === "review") {
@@ -749,11 +1010,10 @@ function updateChrome() {
     captureButton.disabled = !cameraReady || !isUsableVideoFrame(videoEl);
     reviewActions.hidden = true;
   } else {
-    if (activeIndex < 0) captureButton.disabled = true;
+    captureButton.disabled = true;
     reviewActions.hidden = true;
   }
 
-  exportButton.disabled = completedCount !== frameCount;
   document.querySelectorAll(".filter-button").forEach(button => {
     const isActive = button.dataset.filter === selectedFilter;
     button.classList.toggle("active", isActive);
@@ -761,14 +1021,110 @@ function updateChrome() {
   });
 }
 
-function editCompletedFrame(index) {
+function openPhotoEditor(index, participantToEdit = null) {
   const frame = frames[index];
-  activeIndex = index;
-  frame.reviewDataUrl = frame.dataUrl;
-  frame.state = "review";
-  frame.filter = selectedFilter;
-  captureHint.textContent = "Editing completed frame";
-  render();
+  if (!frame) return;
+
+  if (mode === "classic") {
+    if (frame.state !== "completed") return;
+    editingParticipant = null;
+    editorImage.src = frame.dataUrl;
+    editingFilter = frame.filter;
+    editingUploadFilter = frame.filter;
+    editingSourceIsUnfiltered = true;
+  } else {
+    if (participantToEdit !== participant) return;
+    const photo = participant === "A" ? frame.participantAPhoto : frame.participantBPhoto;
+    if (!photo) return;
+    editingParticipant = participant;
+    editorImage.src = photo;
+    editingFilter = getParticipantPhotoFilter(frame, participant);
+    editingUploadFilter = frame[`uploadFilter${participant}`] || editingFilter;
+    editingSourceIsUnfiltered = frame[`sourceIsUnfiltered${participant}`] === true;
+  }
+
+  editingFrameIndex = index;
+  editorTitle.textContent = `Edit frame ${index + 1}`;
+  editorDescription.textContent = mode === "collab"
+    ? `Only Participant ${participant}'s photograph will change.`
+    : "Changes apply only to this photograph.";
+  editorStatus.textContent = editingSourceIsUnfiltered
+    ? ""
+    : "This older stored image already includes its capture filter; its untouched source is unavailable.";
+  editorStatus.classList.toggle("error", false);
+  updateEditorPreview();
+  photoEditorDialog.showModal();
+}
+
+function updateEditorPreview() {
+  const previewFilter = getImageFilterForSource(
+    editingFilter,
+    editingSourceIsUnfiltered,
+    editingUploadFilter,
+  );
+  editorImage.className = `filter-${previewFilter}`;
+  editorFilterList.querySelectorAll(".filter-button").forEach(button => {
+    const selected = button.dataset.filter === editingFilter;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-checked", String(selected));
+  });
+}
+
+function closePhotoEditor() {
+  if (editorSaving) return;
+  if (photoEditorDialog.open) photoEditorDialog.close();
+  editingFrameIndex = -1;
+  editingParticipant = null;
+  editorImage.removeAttribute("src");
+}
+
+async function applyEditedFilter() {
+  const frame = frames[editingFrameIndex];
+  if (!frame || editorSaving) return;
+  if (mode === "classic") {
+    frame.filter = editingFilter;
+    markLocalStateChange();
+    render();
+    closePhotoEditor();
+    return;
+  }
+
+  const requestSessionId = sessionId;
+  const requestParticipant = participant;
+  editorSaving = true;
+  editorApplyButton.disabled = true;
+  editorCancelButton.disabled = true;
+  editorCloseButton.disabled = true;
+  editorStatus.textContent = "Saving your filter…";
+  editorStatus.classList.remove("error");
+  try {
+    const result = await invokePhotoApi({
+      action: "update-photo-filter",
+      sessionId: requestSessionId,
+      token: participantToken,
+      frameNumber: editingFrameIndex + 1,
+      filter: editingFilter,
+    });
+    if (sessionId !== requestSessionId || participant !== requestParticipant ||
+        editingFrameIndex < 0 || frames[editingFrameIndex] !== frame) {
+      return;
+    }
+    frame[`filter${requestParticipant}`] = result.filter;
+    frame[`uploadFilter${requestParticipant}`] = result.upload_filter;
+    frame[`sourceIsUnfiltered${requestParticipant}`] = result.source_is_unfiltered;
+    markLocalStateChange();
+    render();
+    editorSaving = false;
+    closePhotoEditor();
+  } catch (error) {
+    editorStatus.textContent = `Could not save filter: ${error.message}`;
+    editorStatus.classList.add("error");
+  } finally {
+    editorSaving = false;
+    editorApplyButton.disabled = false;
+    editorCancelButton.disabled = false;
+    editorCloseButton.disabled = false;
+  }
 }
 
 function beginCountdown() {
@@ -780,7 +1136,13 @@ function beginCountdown() {
   }
   const frameIndex = activeIndex;
   const frame = frames[frameIndex];
-  frame.filter = selectedFilter;
+  if (mode === "classic") {
+    frame.filter = selectedFilter;
+  } else {
+    frame[`filter${participant}`] = selectedFilter;
+    frame[`uploadFilter${participant}`] = selectedFilter;
+    frame[`sourceIsUnfiltered${participant}`] = true;
+  }
   frame.pendingFilter = selectedFilter;
   frame.state = "countdown";
   markLocalStateChange();
@@ -788,6 +1150,7 @@ function beginCountdown() {
   let count = 3;
   clearInterval(countdownTimer);
   render();
+  ensureActiveFrameVisible(frameIndex);
 
   const countdown = () => {
     if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") {
@@ -818,15 +1181,7 @@ function getVisibleSourceRect(source, destWidth, destHeight) {
   if (!sourceWidth || !sourceHeight) {
     throw new Error("The camera has not produced a usable frame.");
   }
-  const scale = Math.max(destWidth / sourceWidth, destHeight / sourceHeight);
-  const cropWidth = destWidth / scale;
-  const cropHeight = destHeight / scale;
-  return {
-    sx: (sourceWidth - cropWidth) / 2,
-    sy: (sourceHeight - cropHeight) / 2,
-    sw: cropWidth,
-    sh: cropHeight
-  };
+  return getCoverCrop(sourceWidth, sourceHeight, destWidth / destHeight);
 }
 
 function drawCoverVideo(ctx, source, x, y, width, height) {
@@ -838,43 +1193,13 @@ function drawCoverVideo(ctx, source, x, y, width, height) {
   ctx.restore();
 }
 
-function applyFilterToCanvas(ctx, filter) {
-  if (filter === "natural") return;
-  const image = ctx.getImageData(0, 0, canvasEl.width, canvasEl.height);
-  const pixels = image.data;
-  for (let i = 0; i < pixels.length; i += 4) {
-    const red = pixels[i];
-    const green = pixels[i + 1];
-    const blue = pixels[i + 2];
-    if (filter === "mono") {
-      const gray = red * 0.299 + green * 0.587 + blue * 0.114;
-      pixels[i] = pixels[i + 1] = pixels[i + 2] = gray;
-    } else if (filter === "warm") {
-      pixels[i] = Math.min(255, red * 1.06 + 8);
-      pixels[i + 1] = Math.min(255, green * 1.02 + 3);
-      pixels[i + 2] = Math.min(255, blue * 0.88);
-    } else if (filter === "faded") {
-      pixels[i] = Math.min(255, red * 0.92 + 18);
-      pixels[i + 1] = Math.min(255, green * 0.92 + 18);
-      pixels[i + 2] = Math.min(255, blue * 0.92 + 16);
-    }
-  }
-  ctx.putImageData(image, 0, 0);
-}
-
 async function capturePhoto(frameIndex, frame) {
   if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
   try {
     await waitForUsableVideoFrame(videoEl, { timeoutMs: 4000, requireFreshFrame: true });
     if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
     const filter = frame.pendingFilter || frame.filter;
-    const capturedImage = captureParticipantSquare(
-      canvasEl,
-      videoEl,
-      filter,
-      drawCoverVideo,
-      applyFilterToCanvas
-    );
+    const capturedImage = captureParticipantSquare(canvasEl, videoEl, drawCoverVideo);
     if (mode === "classic") {
       frame.reviewDataUrl = capturedImage;
       frame.filter = filter;
@@ -887,7 +1212,9 @@ async function capturePhoto(frameIndex, frame) {
       } else {
         frame.pendingB = capturedImage;
       }
-      frame.filter = filter;
+      frame[`filter${participant}`] = filter;
+      frame[`uploadFilter${participant}`] = filter;
+      frame[`sourceIsUnfiltered${participant}`] = true;
       captureHint.textContent = `Review Participant ${participant}'s photograph`;
       frame.state = "review";
     }
@@ -908,7 +1235,8 @@ confirmButton.addEventListener("click", async () => {
   if (mode === "classic") {
     frame.dataUrl = frame.reviewDataUrl;
     frame.state = "completed";
-    frame.filter = selectedFilter;
+    frame.filter = frame.pendingFilter || frame.filter;
+    frame.pendingFilter = null;
     advanceToNextFrame();
   } else {
     if (frame.uploading) return;
@@ -929,6 +1257,7 @@ confirmButton.addEventListener("click", async () => {
     return;
   }
   render();
+  if (mode === "classic") ensureActiveFrameVisible(activeIndex);
 });
 
 async function submitCollaborativePhoto(frame) {
@@ -939,7 +1268,7 @@ async function submitCollaborativePhoto(frame) {
   const uploadParticipant = participant;
   const uploadToken = participantToken;
   const frameNumber = frame.index + 1;
-  const filter = frame.pendingFilter || frame.filter;
+  const filter = frame.pendingFilter || frame[`filter${uploadParticipant}`] || "natural";
   const operationStorageKey = `stillmate-upload:${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
   const operationId = getStableOperationId(
     frame,
@@ -947,6 +1276,9 @@ async function submitCollaborativePhoto(frame) {
     sessionStorage,
     () => crypto.randomUUID()
   );
+  if (frame.operationStorageUnavailable) {
+    captureHint.textContent = "Keep this tab open while the upload finishes so a retry can reuse its operation.";
+  }
   const uploadContext = {
     sessionId: uploadSessionId,
     participant: uploadParticipant,
@@ -965,7 +1297,6 @@ async function submitCollaborativePhoto(frame) {
     imageBase64: imageData.slice(imageData.indexOf(",") + 1)
   }));
 
-  sessionStorage.removeItem(operationStorageKey);
   const currentFrame = frames[frameNumber - 1];
   const currentOperationId = currentFrame?.pendingOperationId;
   if (!isUploadContextCurrent(uploadContext, {
@@ -997,13 +1328,13 @@ async function submitCollaborativePhoto(frame) {
     captureHint.textContent = "Camera preview is active";
   } else {
     if (uploadParticipant === "A") {
-      invitationToken = sessionStorage.getItem(`stillmate-invite:${sessionId}`);
       showInvitePanel();
     } else {
       captureHint.textContent = "Strip complete";
     }
   }
   render();
+  if (activeIndex >= 0) ensureActiveFrameVisible(activeIndex);
   if (activeIndex < 0 && stream) stopCamera();
   void loadCollaborativeSession({ startCameraAfter: true });
 }
@@ -1021,7 +1352,6 @@ function advanceToNextFrame() {
     nextEmpty.filter = selectedFilter;
     captureHint.textContent = "Camera preview is active";
   }
-  exportButton.disabled = frames.some(item => item.state !== "completed");
 }
 
 retakeButton.addEventListener("click", () => {
@@ -1037,6 +1367,7 @@ retakeButton.addEventListener("click", () => {
   captureButton.disabled = !cameraReady || !isUsableVideoFrame(videoEl);
   retryButton.hidden = true;
   render();
+  ensureActiveFrameVisible();
 });
 
 captureButton.addEventListener("click", beginCountdown);
@@ -1069,13 +1400,84 @@ retrySessionButton.addEventListener("click", async () => {
   }
 });
 
+startSessionButton.addEventListener("click", async () => {
+  if (mode !== "collab" || collaborationStage !== "setup" || sessionStartPending) return;
+  sessionStartPending = true;
+  sessionCreationError = "";
+  render();
+  try {
+    await createCollaborativeSession();
+  } catch (error) {
+    sessionCreationError = error.message || "Unknown session creation error.";
+    collaborationStage = "setup";
+    captureHint.textContent = sessionCreationError;
+  } finally {
+    sessionStartPending = false;
+    render();
+  }
+});
+
+startNewSessionButton.addEventListener("click", () => {
+  if (mode !== "collab" ||
+      !["completed", "waiting_for_b"].includes(collaborationStage)) return;
+  stopSessionPolling();
+  clearInterval(countdownTimer);
+  stopCamera();
+  collaborationStageBeforeSetup = collaborationStage;
+  collaborationStage = "setup";
+  sessionStartPending = false;
+  sessionSyncFailed = false;
+  sessionCreationError = "";
+  pendingFrameCount = defaultFrameCount;
+  frameCountSelect.value = String(pendingFrameCount);
+  frameCountSelect.disabled = false;
+  captureHint.textContent = "Choose a frame count for your new session.";
+  render();
+});
+
+cancelNewSessionButton.addEventListener("click", () => {
+  if (mode !== "collab" || collaborationStage !== "setup" ||
+      !["completed", "waiting_for_participant_b"].includes(collabSessionStatus)) return;
+  pendingFrameCount = frameCount;
+  frameCountSelect.value = String(frameCount);
+  frameCountSelect.disabled = true;
+  collaborationStage = collaborationStageBeforeSetup;
+  sessionCreationError = "";
+  subscribeToCollaborativeSession();
+  render();
+});
+
+editorFilterList.querySelectorAll(".filter-button").forEach(button => {
+  button.addEventListener("click", () => {
+    if (editorSaving) return;
+    editingFilter = button.dataset.filter;
+    editorStatus.textContent = editingSourceIsUnfiltered
+      ? ""
+      : "This older stored image already includes its capture filter; its untouched source is unavailable.";
+    editorStatus.classList.remove("error");
+    updateEditorPreview();
+  });
+});
+editorApplyButton.addEventListener("click", () => void applyEditedFilter());
+editorCancelButton.addEventListener("click", closePhotoEditor);
+editorCloseButton.addEventListener("click", closePhotoEditor);
+photoEditorDialog.addEventListener("cancel", event => {
+  if (editorSaving) event.preventDefault();
+  else closePhotoEditor();
+});
+
 document.querySelectorAll(".filter-button").forEach(button => {
+  if (button.closest("#editorFilterList")) return;
   button.addEventListener("click", () => {
     selectedFilter = button.dataset.filter;
     const active = getActiveFrame();
     if (active) {
-      active.filter = selectedFilter;
-      if (active.state === "active" || active.state === "countdown") {
+      if (mode === "classic") {
+        active.filter = selectedFilter;
+      } else {
+        active[`filter${participant}`] = selectedFilter;
+      }
+      if (["active", "countdown", "review"].includes(active.state) && !active.uploadAttempted) {
         active.pendingFilter = selectedFilter;
       }
     }
@@ -1086,6 +1488,7 @@ document.querySelectorAll(".filter-button").forEach(button => {
 
 document.querySelectorAll(".mode-option").forEach(button => {
   button.addEventListener("click", async () => {
+    if (button.dataset.mode === mode) return;
     mode = button.dataset.mode;
     document.querySelectorAll(".mode-option").forEach(option => {
       const isActive = option === button;
@@ -1094,27 +1497,34 @@ document.querySelectorAll(".mode-option").forEach(button => {
     });
     sessionLabel.textContent = mode === "classic" ? "CLASSIC BOOTH" : "TOGETHER, APART";
     if (mode === "collab") {
-      frameCountSelect.disabled = true;
-      invitePanel.hidden = true;
-      makeFrames();
-      render();
-      try {
-        if (sessionId && participantToken) {
-          await loadCollaborativeSession();
-          subscribeToCollaborativeSession();
-        } else {
-          await createCollaborativeSession();
-        }
-      } catch (error) {
-        captureHint.textContent = `Could not start Together, Apart: ${error.message}`;
-        retrySessionButton.hidden = false;
+      if (sessionId && participantToken) {
+        collaborationStage = "loading";
+        sessionSyncFailed = false;
+        frameCountSelect.disabled = true;
+        makeFrames();
+        render();
+        await loadCollaborativeSession();
+        subscribeToCollaborativeSession();
+        return;
       }
+
+      pendingFrameCount = frameCount;
+      frameCountSelect.value = String(pendingFrameCount);
+      frameCountSelect.disabled = false;
+      collaborationStage = "setup";
+      sessionCreationError = "";
+      stopCamera();
+      makeFrames();
+      captureHint.textContent = "Choose a frame count, then start your session.";
+      render();
       return;
     }
 
     stopSessionPolling();
+    collaborationStage = "classic";
+    frameCount = pendingFrameCount;
+    frameCountSelect.value = String(frameCount);
     frameCountSelect.disabled = false;
-    invitePanel.hidden = true;
     setSessionTimestamp(new Date().toISOString());
     activeIndex = 0;
     makeFrames();
@@ -1124,8 +1534,21 @@ document.querySelectorAll(".mode-option").forEach(button => {
 });
 
 frameCountSelect.addEventListener("change", () => {
-  if (mode === "collab") return;
-  frameCount = Number(frameCountSelect.value);
+  const selectedCount = normalizeFrameCount(frameCountSelect.value);
+  if (mode === "collab") {
+    if (collaborationStage !== "setup") return;
+    pendingFrameCount = selectedCount;
+    sessionCreationError = "";
+    if (!sessionId) {
+      frameCount = selectedCount;
+      makeFrames();
+    }
+    render();
+    return;
+  }
+
+  frameCount = selectedCount;
+  pendingFrameCount = selectedCount;
   setSessionTimestamp(new Date().toISOString());
   makeFrames();
   render();
@@ -1184,14 +1607,46 @@ exportButton.addEventListener("click", async () => {
       const y = frameTop + i * (layout.frameHeight + layout.frameGap);
       if (mode === "classic") {
         const image = await loadExportImage(frames[i].dataUrl);
-        ctx.drawImage(image, layout.padding, y, layout.contentWidth, layout.frameHeight);
+        drawExportPhoto(ctx, image, layout.padding, y, layout.contentWidth, layout.frameHeight, frames[i].filter);
         ctx.strokeRect(layout.padding, y, layout.contentWidth, layout.frameHeight);
       } else {
-        const imageA = await loadExportImage(frames[i].participantAPhoto || frames[i].dataA);
-        const imageB = await loadExportImage(frames[i].participantBPhoto || frames[i].dataB);
         const participantWidth = layout.contentWidth / 2;
-        ctx.drawImage(imageA, layout.padding, y, participantWidth, layout.frameHeight);
-        ctx.drawImage(imageB, layout.padding + participantWidth, y, participantWidth, layout.frameHeight);
+        const photoA = frames[i].participantAPhoto || frames[i].dataA;
+        const photoB = frames[i].participantBPhoto || frames[i].dataB;
+        if (photoA) {
+          const imageA = await loadExportImage(photoA);
+          drawExportPhoto(
+            ctx,
+            imageA,
+            layout.padding,
+            y,
+            participantWidth,
+            layout.frameHeight,
+            getParticipantImageFilter(frames[i], "A"),
+          );
+        } else {
+          drawMissingCollaborativeHalf(ctx, layout.padding, y, participantWidth, layout.frameHeight);
+        }
+        if (photoB) {
+          const imageB = await loadExportImage(photoB);
+          drawExportPhoto(
+            ctx,
+            imageB,
+            layout.padding + participantWidth,
+            y,
+            participantWidth,
+            layout.frameHeight,
+            getParticipantImageFilter(frames[i], "B"),
+          );
+        } else {
+          drawMissingCollaborativeHalf(
+            ctx,
+            layout.padding + participantWidth,
+            y,
+            participantWidth,
+            layout.frameHeight,
+          );
+        }
         ctx.strokeRect(layout.padding, y, layout.contentWidth, layout.frameHeight);
       }
     }
@@ -1229,6 +1684,22 @@ exportButton.addEventListener("click", async () => {
     captureHint.textContent = `Export failed: ${error.message}`;
   }
 });
+
+function drawExportPhoto(ctx, image, x, y, width, height, filter) {
+  ctx.save();
+  ctx.filter = getCanvasFilter(filter);
+  ctx.drawImage(image, x, y, width, height);
+  ctx.restore();
+}
+
+function drawMissingCollaborativeHalf(ctx, x, y, width, height) {
+  ctx.fillStyle = "#dedfd8";
+  ctx.fillRect(x, y, width, height);
+  ctx.beginPath();
+  ctx.arc(x + width / 2, y + height / 2, Math.min(width, height) * 0.1, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(255,255,255,.82)";
+  ctx.fill();
+}
 
 function wrapCaption(ctx, caption, maxWidth, maxLines) {
   const words = caption.split(/\s+/);
@@ -1278,6 +1749,7 @@ copyInviteButton.addEventListener("click", async () => {
 });
 
 makeFrames();
+render();
 sessionLabel.textContent = mode === "classic"
   ? "CLASSIC BOOTH"
   : "TOGETHER, APART";

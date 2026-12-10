@@ -1,3 +1,39 @@
+export const supportedFrameCounts = Object.freeze([2, 3, 4, 5, 6]);
+
+export function normalizeFrameCount(value) {
+  const frameCount = Number(value);
+  if (!Number.isInteger(frameCount) || !supportedFrameCounts.includes(frameCount)) {
+    throw new RangeError("Choose between 2 and 6 frames.");
+  }
+  return frameCount;
+}
+
+export function createFrameModels(frameCount) {
+  return Array.from({ length: normalizeFrameCount(frameCount) }, (_, index) => ({
+    index,
+    state: "empty",
+    dataUrl: null,
+    reviewDataUrl: null,
+    dataA: null,
+    dataB: null,
+    participantAPhoto: null,
+    participantBPhoto: null,
+    filter: "natural",
+    filterA: "natural",
+    filterB: "natural",
+    uploadFilterA: "natural",
+    uploadFilterB: "natural",
+    sourceIsUnfilteredA: false,
+    sourceIsUnfilteredB: false,
+    pendingFilter: null,
+    pendingOperationId: null,
+    operationStorageUnavailable: false,
+    uploadAttempted: false,
+    uploading: false,
+    error: null,
+  }));
+}
+
 export function isUsableVideoFrame(video) {
   return Boolean(
     video &&
@@ -22,7 +58,7 @@ export async function waitForUsableVideoFrame(
         return;
       }
 
-      const events = ["loadeddata", "canplay", "playing", "timeupdate"];
+      const events = ["loadedmetadata", "loadeddata", "canplay", "playing", "timeupdate", "resize"];
       const cleanup = () => {
         clearTimeout(timeout);
         events.forEach(event => video.removeEventListener(event, check));
@@ -91,9 +127,7 @@ export function encodeJpegCanvas(canvas, quality = 0.96) {
 export function captureParticipantSquare(
   canvas,
   video,
-  filter,
-  drawCoverVideo,
-  applyFilter
+  drawCoverVideo
 ) {
   const sourceSide = Math.min(video.videoWidth, video.videoHeight);
   if (!sourceSide) throw new Error("The camera has not produced a usable frame.");
@@ -103,14 +137,69 @@ export function captureParticipantSquare(
   const context = canvas.getContext("2d");
   if (!context) throw new Error("The photograph canvas is unavailable.");
   drawCoverVideo(context, video, 0, 0, outputSide, outputSide);
-  applyFilter(context, filter, 0, 0, outputSide, outputSide);
   return encodeJpegCanvas(canvas);
 }
 
+export function getCoverCrop(sourceWidth, sourceHeight, targetAspect = 1) {
+  if (![sourceWidth, sourceHeight, targetAspect].every(Number.isFinite) ||
+      sourceWidth <= 0 || sourceHeight <= 0 || targetAspect <= 0) {
+    throw new RangeError("Video dimensions and target aspect ratio must be positive.");
+  }
+  const sourceAspect = sourceWidth / sourceHeight;
+  if (sourceAspect > targetAspect) {
+    const width = sourceHeight * targetAspect;
+    return {
+      sx: (sourceWidth - width) / 2,
+      sy: 0,
+      sw: width,
+      sh: sourceHeight,
+    };
+  }
+  const height = sourceWidth / targetAspect;
+  return {
+    sx: 0,
+    sy: (sourceHeight - height) / 2,
+    sw: sourceWidth,
+    sh: height,
+  };
+}
+
+export function getParticipantPhotoFilter(frame, participant) {
+  if (participant === "A") return frame.filterA || "natural";
+  if (participant === "B") return frame.filterB || "natural";
+  throw new Error("Unknown participant.");
+}
+
+export function getImageFilterForSource(filter, sourceIsUnfiltered, uploadFilter) {
+  if (sourceIsUnfiltered || filter !== uploadFilter) return filter;
+  return "natural";
+}
+
+export function getCanvasFilter(filter) {
+  const filters = {
+    natural: "none",
+    warm: "sepia(0.18) saturate(1.12) brightness(1.03)",
+    faded: "sepia(0.12) saturate(0.72) contrast(0.88) brightness(1.08)",
+    mono: "grayscale(1) contrast(1.08)",
+  };
+  if (!Object.hasOwn(filters, filter)) throw new Error("Unknown photograph filter.");
+  return filters[filter];
+}
+
 export function getStableOperationId(frame, storageKey, storage, createId) {
-  const operationId = frame.pendingOperationId || storage.getItem(storageKey) || createId();
+  let storedOperationId = null;
+  try {
+    storedOperationId = storage.getItem(storageKey);
+  } catch {
+    frame.operationStorageUnavailable = true;
+  }
+  const operationId = frame.pendingOperationId || storedOperationId || createId();
   frame.pendingOperationId = operationId;
-  storage.setItem(storageKey, operationId);
+  try {
+    storage.setItem(storageKey, operationId);
+  } catch {
+    frame.operationStorageUnavailable = true;
+  }
   return operationId;
 }
 
@@ -168,13 +257,16 @@ export function applyLocalPhotoConfirmation(
 
   frame[photoProperty] = imageData;
   frame[dataProperty] = imageData;
-  frame.filter = filter;
+  frame[participant === "A" ? "filterA" : "filterB"] = filter;
+  frame[participant === "A" ? "uploadFilterA" : "uploadFilterB"] = filter;
+  frame[participant === "A" ? "sourceIsUnfilteredA" : "sourceIsUnfilteredB"] = true;
   frame.state = "empty";
   frame.reviewDataUrl = null;
   frame.pendingA = null;
   frame.pendingB = null;
   frame.pendingFilter = null;
   frame.pendingOperationId = null;
+  frame.operationStorageUnavailable = false;
   frame.uploadAttempted = false;
   frame.uploading = false;
 

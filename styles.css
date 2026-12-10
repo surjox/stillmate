@@ -452,6 +452,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 .collaborative-half img { transform: none; }
 .collaborative-half.video-mirrored video { transform: scaleX(-1); }
+.camera-preview.camera-pending { visibility: hidden; }
 
 .filter-natural { filter: none; }
 .filter-warm { filter: sepia(.18) saturate(1.12) brightness(1.03); }
@@ -475,6 +476,25 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   font-size: 9px;
   font-variant-numeric: tabular-nums;
 }
+
+.frame-edit-button {
+  position: absolute;
+  z-index: 6;
+  top: 8px;
+  right: 8px;
+  min-width: 46px;
+  min-height: 32px;
+  padding: 0 9px;
+  border: 1px solid rgba(36, 35, 31, .12);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, .94);
+  color: #24231f;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.frame-edit-button:hover { background: #fff; }
 
 .countdown-overlay {
   position: absolute;
@@ -513,6 +533,21 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 .camera-error strong { font-size: 14px; }
 .camera-error span { color: var(--muted); }
+
+.camera-loading {
+  position: absolute;
+  z-index: 2;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  background: var(--surface-soft);
+  color: var(--muted);
+  font-family: "DM Mono", monospace;
+  font-size: 10px;
+  text-align: center;
+  text-transform: uppercase;
+}
 
 .placeholder-half {
   display: grid;
@@ -554,6 +589,34 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   box-shadow: var(--shadow);
   text-align: center;
 }
+
+.camera-workflow {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.camera-workflow[hidden], .session-workflow[hidden] { display: none; }
+
+.session-workflow {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  text-align: left;
+}
+
+.session-message {
+  margin: 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.session-workflow > button { width: 100%; }
+.session-workflow > button[hidden] { display: none; }
 
 .camera-status {
   width: 100%;
@@ -694,17 +757,20 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 .invite-panel {
   width: 100%;
-  margin-top: 20px;
-  padding-top: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 0;
+  padding-top: 0;
   border-top: 1px solid var(--line);
   text-align: left;
 }
 
-.invite-panel p { margin: 0 0 9px; color: var(--muted); font-size: 12px; }
+.invite-panel[hidden] { display: none; }
 .invite-panel input {
   width: 100%;
   min-height: 42px;
-  margin: 0 0 9px;
+  margin: 12px 0 0;
   padding: 0 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -713,6 +779,32 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   font-size: 11px;
 }
 .invite-panel .confirm-button { width: 100%; }
+
+.photo-editor {
+  width: min(620px, calc(100vw - 28px));
+  max-width: none;
+  max-height: min(92svh, 860px);
+  overflow: auto;
+  padding: clamp(16px, 4vw, 28px);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.photo-editor::backdrop { background: rgba(17, 18, 20, .58); backdrop-filter: blur(5px); }
+.editor-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.editor-heading h2 { margin: 0; font-family: "Libre Baskerville", Georgia, serif; font-size: 20px; }
+.editor-heading p { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+.editor-heading .icon-button { flex: 0 0 auto; font-size: 22px; }
+.editor-preview { width: min(100%, 380px); aspect-ratio: 1; margin: 18px auto; overflow: hidden; background: var(--surface-soft); }
+.editor-preview img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.editor-filter-list { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.editor-filter-list .filter-button { min-width: 0; }
+.editor-status { min-height: 1.5em; margin: 10px 0 0; color: var(--error); font-size: 12px; }
+.editor-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+.editor-actions button { min-width: 0; width: 100%; }
 
 .bottombar {
   min-height: 72px;
@@ -739,7 +831,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   :root { --nav-height: 102px; }
   .app-shell {
     min-height: 100svh;
-    padding: env(safe-area-inset-top) max(14px, env(safe-area-inset-right)) calc(190px + env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left));
+    padding: env(safe-area-inset-top) max(14px, env(safe-area-inset-right)) calc(var(--mobile-dock-space, 0px) + 12px) max(14px, env(safe-area-inset-left));
   }
 
   .topbar {
@@ -786,7 +878,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     z-index: 50;
     inset: auto 0 0;
     width: 100%;
-    max-height: min(42svh, 270px);
+    max-height: min(58svh, 420px);
     overflow-y: auto;
     padding: 10px max(16px, env(safe-area-inset-right)) calc(10px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
     border-top: 1px solid var(--line);
@@ -797,11 +889,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
   .capture-panel {
     width: min(100%, 560px);
-    min-height: 68px;
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-    align-items: center;
-    gap: 8px 12px;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 14px;
     margin: 0 auto;
     padding: 0;
     border: 0;
@@ -811,13 +903,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
     text-align: left;
   }
 
+  .camera-workflow { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr); align-items: center; gap: 8px 12px; }
   .camera-status { grid-column: 1; grid-row: 1; justify-content: flex-start; margin: 0; font-size: 9px; }
   .capture-button { grid-column: 2; grid-row: 1; width: 60px; height: 60px; }
   .capture-ring { width: 48px; height: 48px; border-width: 2px; box-shadow: inset 0 0 0 3px var(--surface); }
   .capture-hint { grid-column: 3; grid-row: 1; display: block; margin: 0; font-size: 10px; text-align: right; }
   .capture-actions { grid-column: 1 / -1; grid-row: 2; width: min(100%, 360px); justify-self: center; margin: 4px 0 0; }
   .retry-button { grid-column: 1 / -1; grid-row: 2; width: min(100%, 360px); justify-self: center; margin: 4px 0 0; }
-  .invite-panel { grid-column: 1 / -1; grid-row: 3; margin-top: 8px; padding-top: 10px; }
+  .invite-panel { padding-top: 12px; border-top: 1px solid var(--line); }
+  .session-workflow { gap: 10px; }
+  .session-message { font-size: 12px; }
+  .frame-edit-button { top: 5px; right: 5px; min-width: 42px; min-height: 30px; }
   .bottombar { min-height: 62px; font-size: 9px; }
   .export-button { min-width: 0; min-height: 42px; padding-inline: 12px; }
 }
@@ -835,8 +931,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 }
 
 @media (max-height: 560px) and (max-width: 760px) {
-  .right-controls { max-height: 48svh; }
-  .capture-panel { min-height: 56px; gap: 4px 8px; }
+  .right-controls { max-height: 64svh; }
+  .capture-panel { gap: 8px; }
   .capture-button { width: 50px; height: 50px; }
   .capture-ring { width: 40px; height: 40px; }
   .capture-actions button, .retry-button { min-height: 38px; }

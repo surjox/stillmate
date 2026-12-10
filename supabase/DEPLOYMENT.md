@@ -51,6 +51,21 @@ results. The application does not add table policies or Storage policies.
 Participant data and Storage operations are accessed through the Edge Function
 using validated invitation tokens and its server-side key.
 
+Apply `20261210000002_stillmate_photo_filter_editing.sql` after the two
+existing Stillmate migrations and before deploying the matching Edge Function.
+It adds nullable `display_filter` and `source_is_unfiltered` metadata to the
+existing photo table; it does not replace the immutable upload filter used by
+reservation retries and finalization. The `update-photo-filter` action only
+updates the authenticated participant's submitted photo and is served through
+the Edge Function, not direct client table access.
+
+New captures store unfiltered image pixels and render the selected filter in
+the interface and exported strip. Older photos already contain their original
+capture filter in the stored pixels, so their unfiltered source cannot be
+recovered. Editing an older photo can apply a new display filter, but changing
+back to the original appearance is not guaranteed to reproduce the original
+pixels; the interface warns about this limitation.
+
 The finalization function locks the session row and atomically checks expiry,
 marks only the matching participant/operation/filter/hash photo as submitted,
 and extends the session lifetime. Only `service_role` can call it. This database
