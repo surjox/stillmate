@@ -152,7 +152,7 @@ async function authorize(sessionId: string, token: string) {
 
   const { data: session, error } = await admin
     .from("stillmate_sessions")
-    .select("id, frame_count, status, expires_at, participant_a_token_hash, participant_b_token_hash")
+    .select("id, frame_count, status, created_at, expires_at, participant_a_token_hash, participant_b_token_hash")
     .eq("id", sessionId)
     .maybeSingle();
   if (error) throw new Error("Could not load the session.");
@@ -343,12 +343,14 @@ Deno.serve(async (request) => {
       await enforceSessionCreationLimit(request);
 
       const id = crypto.randomUUID();
+      const createdAt = new Date().toISOString();
       const participantAToken = randomToken();
       const participantBToken = randomToken();
       const { error } = await admin.from("stillmate_sessions").insert({
         id,
         frame_count: frameCount,
         status: "created",
+        created_at: createdAt,
         participant_a_token_hash: await hashToken(participantAToken),
         participant_b_token_hash: await hashToken(participantBToken),
         expires_at: new Date(Date.now() + sessionLifetimeMs).toISOString(),
@@ -358,6 +360,7 @@ Deno.serve(async (request) => {
       return response({
         sessionId: id,
         frameCount,
+        createdAt,
         participant: "A",
         token: participantAToken,
         invitationToken: participantBToken,
@@ -405,6 +408,7 @@ Deno.serve(async (request) => {
       return response({
         sessionId: session.id,
         frameCount: session.frame_count,
+        createdAt: session.created_at,
         status: session.status,
         participant,
         photos,

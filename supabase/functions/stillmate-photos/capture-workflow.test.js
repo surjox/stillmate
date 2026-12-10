@@ -4,6 +4,7 @@ import {
   captureParticipantSquare,
   applyLocalPhotoConfirmation,
   canStartCountdown,
+  calculateExportLayout,
   createUploadCoordinator,
   encodeJpegCanvas,
   getStableOperationId,
@@ -209,6 +210,18 @@ test("empty or invalid canvas output is rejected", () => {
   assert.equal(encodeJpegCanvas(makeJpegCanvas()), "data:image/jpeg;base64,/9j/2Q==");
 });
 
+test("export canvas stays high resolution within the pixel budget", () => {
+  const fourFrameLayout = calculateExportLayout(4, "classic", 14_000_000);
+  const sixFrameLayout = calculateExportLayout(6, "classic", 14_000_000);
+  assert.ok(fourFrameLayout.width >= 1600);
+  assert.ok(sixFrameLayout.width >= 1400);
+  assert.ok(sixFrameLayout.width * sixFrameLayout.height <= 14_000_000);
+  assert.equal(calculateExportLayout(4, "collab").frameHeight, 838);
+  const noMetadata = calculateExportLayout(4, "classic", 14_000_000, false, false);
+  assert.equal(noMetadata.headerHeight, 0);
+  assert.equal(noMetadata.footerHeight, 62);
+});
+
 test("participant square capture uses the local camera without remote-photo retrieval", () => {
   const calls = [];
   const canvas = {
@@ -226,8 +239,10 @@ test("participant square capture uses the local camera without remote-photo retr
     (...args) => calls.push(["filter", ...args.slice(1)])
   );
   assert.equal(dataUrl, "data:image/jpeg;base64,/9j/2Q==");
+  assert.equal(canvas.width, 480);
+  assert.equal(canvas.height, 480);
   assert.deepEqual(calls, [
-    ["draw", video, 0, 0, 300, 300],
-    ["filter", "natural", 0, 0, 300, 300],
+    ["draw", video, 0, 0, 480, 480],
+    ["filter", "natural", 0, 0, 480, 480],
   ]);
 });

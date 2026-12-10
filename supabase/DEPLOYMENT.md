@@ -104,3 +104,10 @@ prove participant authorization. Instead, each participant polls
 15 seconds. The function refreshes signed URLs periodically and returns URLs
 only for newly seen photos or when renewal is due. No Realtime publication
 membership is required.
+
+## Strip timestamps
+
+Collaborative strips use the session's server-created `created_at` value.
+Classic Booth uses the time the local session is initialized. Both are rendered
+in UTC as `HH:MM · Month D, YYYY`, independent of each participant's device
+timezone; downloading the strip does not change its timestamp.

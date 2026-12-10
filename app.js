@@ -1,8 +1,8 @@
 import { createClient } from "@supabase/supabase-js";
 import {
   captureParticipantSquare,
+  calculateExportLayout,
   createUploadCoordinator,
-  encodeJpegCanvas,
   getStableOperationId,
   isSessionSnapshotCurrent,
   isUploadContextCurrent,
@@ -44,6 +44,10 @@ const frameCountSelect = document.getElementById("frameCountSelect");
 const invitePanel = document.getElementById("invitePanel");
 const inviteLink = document.getElementById("inviteLink");
 const copyInviteButton = document.getElementById("copyInviteButton");
+const themeToggle = document.getElementById("themeToggle");
+const captionInput = document.getElementById("captionInput");
+const captionPreview = document.getElementById("captionPreview");
+const showTimestampToggle = document.getElementById("showTimestamp");
 
 let frameCount = 4;
 let mode = "classic";
@@ -53,6 +57,7 @@ let activeIndex = 0;
 let countdownTimer = null;
 let sessionTimer = null;
 let sessionSeconds = 0;
+let sessionTimestamp = new Date().toISOString();
 let stream = null;
 let frames = [];
 let collabSessionStatus = "participant_a_capturing";
@@ -78,8 +83,79 @@ participantToken = fragmentParams.get("token") || urlParams.get("token");
 mode = sessionId && participantToken ? "collab" : mode;
 frameCountSelect.disabled = mode === "collab";
 
-document.getElementById("stripDate").textContent =
-  new Intl.DateTimeFormat("en", { month: "short", day: "2-digit", year: "numeric" }).format(new Date()).toUpperCase();
+setSessionTimestamp(sessionTimestamp);
+
+function formatSessionTimestamp(timestamp) {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) throw new Error("The session timestamp is invalid.");
+  const time = new Intl.DateTimeFormat("en-GB", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+    timeZone: "UTC"
+  }).format(date);
+  const dateLabel = new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC"
+  }).format(date);
+  return `${time} · ${dateLabel}`;
+}
+
+function setSessionTimestamp(timestamp) {
+  sessionTimestamp = timestamp;
+  const stripDate = document.getElementById("stripDate");
+  stripDate.dateTime = new Date(timestamp).toISOString();
+  stripDate.textContent = formatSessionTimestamp(timestamp);
+}
+
+function applyTheme(theme, persist = false) {
+  if (theme !== "dark" && theme !== "light") theme = "light";
+  document.documentElement.dataset.theme = theme;
+  const nextTheme = theme === "dark" ? "light" : "dark";
+  themeToggle.setAttribute("aria-label", `Switch to ${nextTheme} mode`);
+  themeToggle.setAttribute("aria-pressed", String(theme === "dark"));
+  themeToggle.title = `Switch to ${nextTheme} mode`;
+  document.querySelector('meta[name="theme-color"]').content =
+    theme === "dark" ? "#111214" : "#F7F6F2";
+  if (persist) {
+    try {
+      localStorage.setItem("stillmate-theme", theme);
+      hasSavedThemePreference = true;
+    } catch {
+      captureHint.textContent = "Theme changed, but this browser could not save the preference.";
+    }
+  }
+}
+
+applyTheme(document.documentElement.dataset.theme || "light");
+let hasSavedThemePreference = false;
+try {
+  hasSavedThemePreference = Boolean(localStorage.getItem("stillmate-theme"));
+} catch {
+  hasSavedThemePreference = false;
+}
+const systemThemeQuery = window.matchMedia?.("(prefers-color-scheme: dark)");
+systemThemeQuery?.addEventListener?.("change", event => {
+  if (!hasSavedThemePreference) applyTheme(event.matches ? "dark" : "light");
+});
+
+themeToggle.addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+});
+
+function updateCaptionPreview() {
+  captionPreview.textContent = captionInput.value.trim();
+  photoStripEl.classList.toggle("has-caption", Boolean(captionPreview.textContent));
+}
+
+updateCaptionPreview();
+captionInput.addEventListener("input", updateCaptionPreview);
+
+showTimestampToggle.addEventListener("change", () => {
+  photoStripEl.classList.toggle("no-timestamp", !showTimestampToggle.checked);
+});
 
 function makeFrames() {
   frames = Array.from({ length: frameCount }, (_, index) => ({
@@ -132,6 +208,8 @@ function setCameraStatus(status) {
   } else {
     cameraStatusText.textContent = "Connecting camera";
   }
+  cameraStatusText.title = status === "live" ? cameraStatusText.title : "";
+  if (status !== "live") cameraStatusText.removeAttribute("aria-label");
 }
 
 function stopCamera() {
@@ -242,6 +320,7 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
     }
     if (refreshPhotoUrls) lastPhotoUrlRefreshAt = Date.now();
     participant = result.participant;
+    if (result.createdAt) setSessionTimestamp(result.createdAt);
     frameCount = result.frameCount;
     frameCountSelect.value = String(frameCount);
     frameCountSelect.disabled = true;
@@ -399,10 +478,7 @@ async function startCamera() {
   try {
     setCameraStatus("connecting");
     retryButton.hidden = true;
-    const newStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
-      audio: false
-    });
+    const newStream = await getCameraStream();
     if (generation !== cameraGeneration || mode !== "classic" && activeIndex < 0) {
       newStream.getTracks().forEach(track => track.stop());
       return;
@@ -422,6 +498,16 @@ async function startCamera() {
     if (generation !== cameraGeneration) return;
     cameraReady = true;
     setCameraStatus("live");
+    const settings = stream.getVideoTracks()[0]?.getSettings?.() || {};
+    const cameraWidth = settings.width || videoEl.videoWidth;
+    const cameraHeight = settings.height || videoEl.videoHeight;
+    if (cameraWidth && cameraHeight) {
+      cameraStatusText.title = `Camera capture resolution: ${cameraWidth} × ${cameraHeight}`;
+      cameraStatusText.setAttribute(
+        "aria-label",
+        `Camera live, capture resolution ${cameraWidth} by ${cameraHeight} pixels`
+      );
+    }
     captureHint.textContent = "Camera preview is active";
     markLocalStateChange();
     render();
@@ -436,6 +522,26 @@ async function startCamera() {
     setFrameError(error.name === "NotAllowedError"
       ? "Camera access was not allowed."
       : error.message || "A camera could not be started.");
+  }
+}
+
+async function getCameraStream() {
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: {
+        facingMode: { ideal: "user" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+        frameRate: { ideal: 30 }
+      },
+      audio: false
+    });
+  } catch (error) {
+    if (!["OverconstrainedError", "ConstraintNotSatisfiedError"].includes(error.name)) throw error;
+    return navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: "user" } },
+      audio: false
+    });
   }
 }
 
@@ -634,6 +740,7 @@ function updateChrome() {
     confirmButton.textContent = frame.uploading
       ? "Uploading…"
       : frame.uploadAttempted ? "Retry upload" : "Confirm";
+    confirmButton.dataset.loading = String(Boolean(frame.uploading));
     retakeButton.disabled = Boolean(frame.uploadAttempted);
   } else if (frame?.state === "error") {
     captureButton.disabled = true;
@@ -706,8 +813,11 @@ function beginCountdown() {
 }
 
 function getVisibleSourceRect(source, destWidth, destHeight) {
-  const sourceWidth = source.videoWidth || 1280;
-  const sourceHeight = source.videoHeight || 720;
+  const sourceWidth = source.videoWidth;
+  const sourceHeight = source.videoHeight;
+  if (!sourceWidth || !sourceHeight) {
+    throw new Error("The camera has not produced a usable frame.");
+  }
   const scale = Math.max(destWidth / sourceWidth, destHeight / sourceHeight);
   const cropWidth = destWidth / scale;
   const cropHeight = destHeight / scale;
@@ -752,60 +862,30 @@ function applyFilterToCanvas(ctx, filter) {
   ctx.putImageData(image, 0, 0);
 }
 
-function applyFilterToCanvasRegion(ctx, filter, x, y, width, height) {
-  if (filter === "natural") return;
-  const image = ctx.getImageData(x, y, width, height);
-  const pixels = image.data;
-  for (let i = 0; i < pixels.length; i += 4) {
-    const red = pixels[i];
-    const green = pixels[i + 1];
-    const blue = pixels[i + 2];
-    if (filter === "mono") {
-      const gray = red * 0.299 + green * 0.587 + blue * 0.114;
-      pixels[i] = pixels[i + 1] = pixels[i + 2] = gray;
-    } else if (filter === "warm") {
-      pixels[i] = Math.min(255, red * 1.06 + 8);
-      pixels[i + 1] = Math.min(255, green * 1.02 + 3);
-      pixels[i + 2] = Math.min(255, blue * 0.88);
-    } else if (filter === "faded") {
-      pixels[i] = Math.min(255, red * 0.92 + 18);
-      pixels[i + 1] = Math.min(255, green * 0.92 + 18);
-      pixels[i + 2] = Math.min(255, blue * 0.92 + 16);
-    }
-  }
-  ctx.putImageData(image, x, y);
-}
-
 async function capturePhoto(frameIndex, frame) {
   if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
   try {
     await waitForUsableVideoFrame(videoEl, { timeoutMs: 4000, requireFreshFrame: true });
     if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
     const filter = frame.pendingFilter || frame.filter;
+    const capturedImage = captureParticipantSquare(
+      canvasEl,
+      videoEl,
+      filter,
+      drawCoverVideo,
+      applyFilterToCanvas
+    );
     if (mode === "classic") {
-      const ctx = canvasEl.getContext("2d");
-      if (!ctx) throw new Error("The photograph canvas is unavailable.");
-      canvasEl.width = 600;
-      canvasEl.height = 600;
-      drawCoverVideo(ctx, videoEl, 0, 0, 600, 600);
-      applyFilterToCanvas(ctx, filter);
-      frame.reviewDataUrl = encodeJpegCanvas(canvasEl);
+      frame.reviewDataUrl = capturedImage;
       frame.filter = filter;
       frame.state = "review";
       captureHint.textContent = "Review your photograph";
     } else {
-      const participantPhoto = captureParticipantSquare(
-        canvasEl,
-        videoEl,
-        filter,
-        drawCoverVideo,
-        applyFilterToCanvasRegion
-      );
-      frame.reviewDataUrl = participantPhoto;
+      frame.reviewDataUrl = capturedImage;
       if (participant === "A") {
-        frame.pendingA = participantPhoto;
+        frame.pendingA = capturedImage;
       } else {
-        frame.pendingB = participantPhoto;
+        frame.pendingB = capturedImage;
       }
       frame.filter = filter;
       captureHint.textContent = `Review Participant ${participant}'s photograph`;
@@ -995,7 +1075,9 @@ document.querySelectorAll(".filter-button").forEach(button => {
     const active = getActiveFrame();
     if (active) {
       active.filter = selectedFilter;
-      if (active.state === "active") active.pendingFilter = selectedFilter;
+      if (active.state === "active" || active.state === "countdown") {
+        active.pendingFilter = selectedFilter;
+      }
     }
     markLocalStateChange();
     render();
@@ -1033,6 +1115,7 @@ document.querySelectorAll(".mode-option").forEach(button => {
     stopSessionPolling();
     frameCountSelect.disabled = false;
     invitePanel.hidden = true;
+    setSessionTimestamp(new Date().toISOString());
     activeIndex = 0;
     makeFrames();
     render();
@@ -1043,6 +1126,7 @@ document.querySelectorAll(".mode-option").forEach(button => {
 frameCountSelect.addEventListener("change", () => {
   if (mode === "collab") return;
   frameCount = Number(frameCountSelect.value);
+  setSessionTimestamp(new Date().toISOString());
   makeFrames();
   render();
 });
@@ -1055,54 +1139,120 @@ document.getElementById("fullscreenButton").addEventListener("click", async () =
 });
 
 exportButton.addEventListener("click", async () => {
-  const output = document.createElement("canvas");
-  const frameWidth = 600;
-  const classicFrameHeight = 600;
-  const collabFrameHeight = 300;
-  const frameHeight = mode === "classic" ? classicFrameHeight : collabFrameHeight;
-  output.width = frameWidth;
-  output.height = 170 + frameHeight * frameCount + 14 * (frameCount - 1);
-  const ctx = output.getContext("2d");
-  ctx.fillStyle = "#fbfaf7";
-  ctx.fillRect(0, 0, output.width, output.height);
-  ctx.fillStyle = "#25241f";
-  ctx.textAlign = "left";
-  ctx.font = "28px Georgia";
-  ctx.fillText("stillmate", 30, 55);
-  ctx.font = "14px monospace";
-  ctx.textAlign = "right";
-  ctx.fillText(document.getElementById("stripDate").textContent, frameWidth - 30, 55);
-
   try {
+    if (document.fonts?.ready) await document.fonts.ready;
+    const deviceMemory = navigator.deviceMemory || 4;
+    const maxPixels = deviceMemory <= 2 ? 9_000_000 : deviceMemory <= 4 ? 14_000_000 : 20_000_000;
+    const caption = captionInput.value.trim();
+    const includeTimestamp = showTimestampToggle.checked;
+    const layout = calculateExportLayout(
+      frameCount,
+      mode,
+      maxPixels,
+      includeTimestamp,
+      caption.length > 0
+    );
+    const output = document.createElement("canvas");
+    output.width = layout.width;
+    output.height = layout.height;
+    const ctx = output.getContext("2d");
+    if (!ctx) throw new Error("The strip canvas could not be created.");
+    ctx.scale(layout.scale, layout.scale);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, layout.width / layout.scale, layout.height / layout.scale);
+    ctx.strokeStyle = "#e5e1d9";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(1, 1, layout.width / layout.scale - 2, layout.height / layout.scale - 2);
+
+    if (includeTimestamp) {
+      ctx.fillStyle = "#77746d";
+      ctx.font = '34px "DM Mono", monospace';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        formatSessionTimestamp(sessionTimestamp),
+        layout.width / layout.scale / 2,
+        layout.padding + layout.headerHeight / 2,
+        layout.contentWidth
+      );
+    }
+
+    const frameTop = layout.padding + layout.headerHeight + layout.headerGap;
     for (let i = 0; i < frameCount; i += 1) {
-      const y = 82 + i * (frameHeight + 14);
+      const y = frameTop + i * (layout.frameHeight + layout.frameGap);
       if (mode === "classic") {
         const image = await loadExportImage(frames[i].dataUrl);
-        ctx.drawImage(image, 0, y, frameWidth, frameHeight);
+        ctx.drawImage(image, layout.padding, y, layout.contentWidth, layout.frameHeight);
+        ctx.strokeRect(layout.padding, y, layout.contentWidth, layout.frameHeight);
       } else {
-        const imageA = await loadExportImage(frames[i].participantAPhoto);
-        const imageB = await loadExportImage(frames[i].participantBPhoto);
-        ctx.drawImage(imageA, 0, y, frameWidth / 2, frameHeight);
-        ctx.drawImage(imageB, frameWidth / 2, y, frameWidth / 2, frameHeight);
+        const imageA = await loadExportImage(frames[i].participantAPhoto || frames[i].dataA);
+        const imageB = await loadExportImage(frames[i].participantBPhoto || frames[i].dataB);
+        const participantWidth = layout.contentWidth / 2;
+        ctx.drawImage(imageA, layout.padding, y, participantWidth, layout.frameHeight);
+        ctx.drawImage(imageB, layout.padding + participantWidth, y, participantWidth, layout.frameHeight);
+        ctx.strokeRect(layout.padding, y, layout.contentWidth, layout.frameHeight);
       }
     }
+
+    if (caption) {
+      ctx.fillStyle = "#24231f";
+      ctx.font = '42px "Libre Baskerville", Georgia, serif';
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const footerTop = frameTop + frameCount * layout.frameHeight +
+        (frameCount - 1) * layout.frameGap + layout.footerGap;
+      const lines = wrapCaption(ctx, caption, layout.contentWidth - 70, 3);
+      const lineHeight = 54;
+      const captionHeight = lines.length * lineHeight;
+      const firstLineY = footerTop + (layout.footerHeight - captionHeight) / 2 + lineHeight / 2;
+      lines.forEach((line, index) => {
+        ctx.fillText(line, layout.width / layout.scale / 2, firstLineY + index * lineHeight, layout.contentWidth - 70);
+      });
+    }
+
+    const blob = await new Promise((resolve, reject) => {
+      output.toBlob(
+        result => result ? resolve(result) : reject(new Error("The strip image could not be encoded.")),
+        "image/jpeg",
+        0.96
+      );
+    });
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.download = `stillmate-${mode}-strip.jpg`;
+    link.href = objectUrl;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
   } catch (error) {
     captureHint.textContent = `Export failed: ${error.message}`;
-    return;
   }
-
-  ctx.fillStyle = "#25241f";
-  ctx.textAlign = "left";
-  ctx.font = "13px monospace";
-  ctx.fillText("MEMORIES, MADE STILL.", 30, output.height - 28);
-  ctx.textAlign = "right";
-  ctx.fillText("✦", frameWidth - 30, output.height - 28);
-
-  const link = document.createElement("a");
-  link.download = `stillmate-${mode}-strip.jpg`;
-  link.href = output.toDataURL("image/jpeg", 0.94);
-  link.click();
 });
+
+function wrapCaption(ctx, caption, maxWidth, maxLines) {
+  const words = caption.split(/\s+/);
+  const lines = [];
+  let line = "";
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (line && ctx.measureText(candidate).width > maxWidth) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = candidate;
+    }
+  }
+  if (line) lines.push(line);
+  if (lines.length <= maxLines) return lines;
+  const clipped = lines.slice(0, maxLines);
+  let lastLine = clipped[maxLines - 1];
+  while (lastLine && ctx.measureText(`${lastLine}…`).width > maxWidth) {
+    lastLine = lastLine.slice(0, -1);
+  }
+  clipped[maxLines - 1] = `${lastLine.trimEnd()}…`;
+  return clipped;
+}
 
 function loadExportImage(src) {
   return new Promise((resolve, reject) => {

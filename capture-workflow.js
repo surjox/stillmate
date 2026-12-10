@@ -69,7 +69,7 @@ export async function waitForUsableVideoFrame(
   }
 }
 
-export function encodeJpegCanvas(canvas, quality = 0.92) {
+export function encodeJpegCanvas(canvas, quality = 0.96) {
   if (!canvas?.width || !canvas?.height) {
     throw new Error("The photograph canvas is empty.");
   }
@@ -95,12 +95,15 @@ export function captureParticipantSquare(
   drawCoverVideo,
   applyFilter
 ) {
-  canvas.width = 300;
-  canvas.height = 300;
+  const sourceSide = Math.min(video.videoWidth, video.videoHeight);
+  if (!sourceSide) throw new Error("The camera has not produced a usable frame.");
+  const outputSide = Math.min(sourceSide, 1600);
+  canvas.width = outputSide;
+  canvas.height = outputSide;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("The photograph canvas is unavailable.");
-  drawCoverVideo(context, video, 0, 0, 300, 300);
-  applyFilter(context, filter, 0, 0, 300, 300);
+  drawCoverVideo(context, video, 0, 0, outputSide, outputSide);
+  applyFilter(context, filter, 0, 0, outputSide, outputSide);
   return encodeJpegCanvas(canvas);
 }
 
@@ -188,5 +191,40 @@ export function applyLocalPhotoConfirmation(
     status: participant === "A"
       ? nextIndex >= 0 ? "participant_a_capturing" : "waiting_for_participant_b"
       : nextIndex >= 0 ? "participant_b_capturing" : "completed",
+  };
+}
+
+export function calculateExportLayout(
+  frameCount,
+  mode,
+  maxPixels = 16_000_000,
+  includeTimestamp = true,
+  hasCaption = true
+) {
+  const outerWidth = 1800;
+  const padding = 62;
+  const contentWidth = outerWidth - padding * 2;
+  const headerHeight = includeTimestamp ? 145 : 0;
+  const headerGap = 0;
+  const frameGap = 34;
+  const footerGap = 0;
+  const footerHeight = hasCaption ? 180 : 62;
+  const frameHeight = mode === "classic" ? contentWidth : contentWidth / 2;
+  const outerHeight = padding * 2 + headerHeight + headerGap +
+    frameHeight * frameCount + frameGap * (frameCount - 1) +
+    footerGap + footerHeight;
+  const scale = Math.min(1, Math.sqrt(maxPixels / (outerWidth * outerHeight)));
+  return {
+    scale,
+    width: Math.floor(outerWidth * scale),
+    height: Math.floor(outerHeight * scale),
+    padding,
+    contentWidth,
+    headerHeight,
+    headerGap,
+    frameGap,
+    footerGap,
+    footerHeight,
+    frameHeight,
   };
 }
