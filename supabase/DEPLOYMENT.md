@@ -58,6 +58,9 @@ existing photo table; it does not replace the immutable upload filter used by
 reservation retries and finalization. The `update-photo-filter` action only
 updates the authenticated participant's submitted photo and is served through
 the Edge Function, not direct client table access.
+If the UI reports `Unsupported action` while saving a filter, the deployed
+Edge Function is older than the frontend; applying the migration alone is not
+sufficient.
 
 New captures store unfiltered image pixels and render the selected filter in
 the interface and exported strip. Older photos already contain their original

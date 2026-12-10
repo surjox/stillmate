@@ -1117,7 +1117,10 @@ async function applyEditedFilter() {
     editorSaving = false;
     closePhotoEditor();
   } catch (error) {
-    editorStatus.textContent = `Could not save filter: ${error.message}`;
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    editorStatus.textContent = errorMessage.toLowerCase().includes("unsupported action")
+      ? "This session is using an older Stillmate photo service. Apply the filter-editing migration and deploy the latest stillmate-photos function, then retry."
+      : `Could not save filter: ${errorMessage}`;
     editorStatus.classList.add("error");
   } finally {
     editorSaving = false;
