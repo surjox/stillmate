@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --test supabase/functions/stillmate-photos/session-state.test.js"
+    "test": "node --test supabase/functions/stillmate-photos/session-state.test.js supabase/functions/stillmate-photos/capture-workflow.test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.0"

@@ -1,4 +1,16 @@
 import { createClient } from "@supabase/supabase-js";
+import {
+  captureParticipantSquare,
+  createUploadCoordinator,
+  encodeJpegCanvas,
+  getStableOperationId,
+  isSessionSnapshotCurrent,
+  isUploadContextCurrent,
+  applyLocalPhotoConfirmation,
+  canStartCountdown,
+  isUsableVideoFrame,
+  waitForUsableVideoFrame,
+} from "./capture-workflow.js";
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 const supabasePublicKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
@@ -54,6 +66,10 @@ let lastPhotoUrlRefreshAt = 0;
 let loadingSession = false;
 let queuedSessionReload = false;
 let queuedReloadStartsCamera = false;
+let localStateRevision = 0;
+let cameraGeneration = 0;
+let cameraReady = false;
+const uploadCoordinator = createUploadCoordinator();
 
 const urlParams = new URLSearchParams(window.location.search);
 const fragmentParams = new URLSearchParams(window.location.hash.slice(1));
@@ -76,6 +92,10 @@ function makeFrames() {
     participantAPhoto: null,
     participantBPhoto: null,
     filter: "natural",
+    pendingFilter: null,
+    pendingOperationId: null,
+    uploadAttempted: false,
+    uploading: false,
     error: null
   }));
   participantAFrameIndex = 0;
@@ -86,6 +106,10 @@ function makeFrames() {
     frames[activeIndex].state = "active";
     frames[activeIndex].filter = selectedFilter;
   }
+}
+
+function markLocalStateChange() {
+  localStateRevision += 1;
 }
 
 function startSessionTimer() {
@@ -111,6 +135,8 @@ function setCameraStatus(status) {
 }
 
 function stopCamera() {
+  cameraGeneration += 1;
+  cameraReady = false;
   if (stream) {
     stream.getTracks().forEach(track => track.stop());
     stream = null;
@@ -191,10 +217,12 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
   loadingSession = true;
   try {
     const requestSessionId = sessionId;
+    const requestToken = participantToken;
+    const revisionAtStart = localStateRevision;
     const previousFrames = frames;
     const refreshPhotoUrls = Date.now() - lastPhotoUrlRefreshAt >= 4 * 60 * 1000;
     const localTransient = activeIndex >= 0 &&
-      ["review", "countdown"].includes(frames[activeIndex]?.state)
+      ["review", "countdown", "error"].includes(frames[activeIndex]?.state)
       ? { index: activeIndex, state: frames[activeIndex].state, frame: frames[activeIndex] }
       : null;
     const result = await invokePhotoApi({
@@ -206,7 +234,12 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
       ),
       refreshPhotoUrls
     });
-    if (mode !== "collab" || sessionId !== requestSessionId) return;
+    if (mode !== "collab" || sessionId !== requestSessionId || participantToken !== requestToken) return;
+    if (!isSessionSnapshotCurrent(revisionAtStart, localStateRevision)) {
+      queuedSessionReload = true;
+      queuedReloadStartsCamera ||= startCameraAfter;
+      return;
+    }
     if (refreshPhotoUrls) lastPhotoUrlRefreshAt = Date.now();
     participant = result.participant;
     frameCount = result.frameCount;
@@ -252,27 +285,39 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
     });
     if (localTransient && localTransient.index < frames.length) {
       const restored = localTransient.frame;
-      frames[localTransient.index] = {
-        ...frames[localTransient.index],
-        state: localTransient.state,
-        reviewDataUrl: restored.reviewDataUrl,
-        pendingA: restored.pendingA,
-        pendingB: restored.pendingB,
-        pendingOperationId: restored.pendingOperationId
-      };
-      activeIndex = localTransient.index;
+      const currentFrame = frames[localTransient.index];
+      const ownPhoto = participant === "A"
+        ? currentFrame.participantAPhoto
+        : currentFrame.participantBPhoto;
+      if (!ownPhoto) {
+        frames[localTransient.index] = {
+          ...currentFrame,
+          state: localTransient.state,
+          reviewDataUrl: restored.reviewDataUrl,
+          pendingA: restored.pendingA,
+          pendingB: restored.pendingB,
+          pendingFilter: restored.pendingFilter,
+          pendingOperationId: restored.pendingOperationId,
+          uploadAttempted: restored.uploadAttempted,
+          uploading: restored.uploading,
+          error: restored.error
+        };
+        activeIndex = localTransient.index;
+      }
     }
 
     invitePanel.hidden = true;
     retrySessionButton.hidden = true;
-    if (!localTransient) activeIndex = -1;
+    const restoredTransient = localTransient &&
+      frames[localTransient.index]?.state === localTransient.state;
+    if (!restoredTransient) activeIndex = -1;
 
-    if (localTransient?.state === "review") {
+    if (restoredTransient && localTransient.state === "review") {
       captureHint.textContent = "Review your photograph";
-    } else if (localTransient?.state === "countdown") {
+    } else if (restoredTransient && localTransient.state === "countdown") {
       captureHint.textContent = "Countdown in progress";
-    } else if (localTransient) {
-      captureHint.textContent = "Camera preview is active";
+    } else if (restoredTransient && localTransient.state === "error") {
+      captureHint.textContent = localTransient.frame.error || "Camera unavailable";
     } else if (participant === "A") {
       if (participantAFrameIndex >= frameCount ||
           collabSessionStatus === "waiting_for_participant_b" ||
@@ -306,7 +351,7 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
     }
 
     if (activeIndex >= 0) {
-      if (!localTransient) {
+      if (!restoredTransient) {
         frames[activeIndex].state = "active";
         captureHint.textContent = "Camera preview is active";
       }
@@ -314,7 +359,7 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
     sessionLabel.textContent = "TOGETHER, APART";
     render();
 
-    if (startCameraAfter && activeIndex >= 0 && frames[activeIndex].state === "active" && !stream) void startCamera();
+    if (startCameraAfter && activeIndex >= 0 && frames[activeIndex].state === "active" && !cameraReady) void startCamera();
     else if (activeIndex < 0 && stream) stopCamera();
   } catch (error) {
     captureHint.textContent = `Session unavailable: ${error.message}`;
@@ -347,40 +392,65 @@ async function startCamera() {
     return;
   }
 
+  if (cameraReady) return;
+  const generation = ++cameraGeneration;
+  cameraReady = false;
+  captureButton.disabled = true;
   try {
     setCameraStatus("connecting");
     retryButton.hidden = true;
-    stream = await navigator.mediaDevices.getUserMedia({
+    const newStream = await navigator.mediaDevices.getUserMedia({
       video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
       audio: false
     });
+    if (generation !== cameraGeneration || mode !== "classic" && activeIndex < 0) {
+      newStream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    stream?.getTracks().forEach(track => track.stop());
+    stream = newStream;
+    videoEl.hidden = false;
+    videoEl.muted = true;
+    videoEl.playsInline = true;
     videoEl.srcObject = stream;
-    await videoEl.play();
     if (activeIndex >= 0 && frames[activeIndex]?.state === "error") {
       frames[activeIndex].state = "active";
     }
+    render();
+    await videoEl.play();
+    await waitForUsableVideoFrame(videoEl, { timeoutMs: 12000 });
+    if (generation !== cameraGeneration) return;
+    cameraReady = true;
     setCameraStatus("live");
-    captureButton.disabled = false;
     captureHint.textContent = "Camera preview is active";
+    markLocalStateChange();
     render();
   } catch (error) {
+    if (generation !== cameraGeneration) return;
+    stream?.getTracks().forEach(track => track.stop());
+    stream = null;
+    videoEl.srcObject = null;
+    cameraReady = false;
     setCameraStatus("error");
     captureButton.disabled = true;
-    captureHint.textContent = "Camera permission needed";
     setFrameError(error.name === "NotAllowedError"
       ? "Camera access was not allowed."
-      : "A camera could not be found.");
+      : error.message || "A camera could not be started.");
   }
 }
 
-function setFrameError(message) {
-  const frame = frames[activeIndex];
+function setFrameError(message, index = activeIndex) {
+  const frame = frames[index];
   if (!frame) return;
   frame.state = "error";
   frame.error = message;
+  frame.uploading = false;
   captureButton.disabled = true;
   reviewActions.hidden = true;
   retryButton.hidden = false;
+  retryButton.textContent = cameraReady ? "Retry capture" : "Retry camera";
+  captureHint.textContent = message;
+  markLocalStateChange();
   render();
 }
 
@@ -388,14 +458,12 @@ function getActiveFrame() {
   return frames.find(frame => frame.state === "active" || frame.state === "countdown" || frame.state === "review");
 }
 
-function makeCameraClone(filter) {
-  const clone = videoEl.cloneNode(true);
-  clone.hidden = false;
-  clone.muted = true;
-  clone.className = `camera-preview filter-${filter}`;
-  clone.srcObject = videoEl.srcObject;
-  clone.play().catch(() => {});
-  return clone;
+function makeCameraPreview(filter) {
+  videoEl.hidden = false;
+  videoEl.muted = true;
+  videoEl.playsInline = true;
+  videoEl.className = `camera-preview filter-${filter}`;
+  return videoEl;
 }
 
 function render() {
@@ -410,7 +478,7 @@ function render() {
 
     if (mode === "classic") {
       if (frame.state === "active" || frame.state === "countdown") {
-        frameEl.appendChild(makeCameraClone(frame.filter));
+        frameEl.appendChild(makeCameraPreview(frame.filter));
       } else if (frame.state === "review") {
         frameEl.appendChild(makeImage(frame.reviewDataUrl, `Review photograph ${index + 1}`, frame.filter, "review-image"));
       } else if (frame.state === "completed") {
@@ -443,6 +511,17 @@ function render() {
   });
 
   updateChrome();
+  if (cameraReady && stream && activeIndex >= 0 && frames[activeIndex]?.state === "active") {
+    queueMicrotask(() => {
+      if (!cameraReady || !stream || activeIndex < 0 ||
+          frames[activeIndex]?.state !== "active" || !videoEl.paused) return;
+      videoEl.play().catch(error => {
+        cameraReady = false;
+        setCameraStatus("error");
+        setFrameError(error.message || "The camera preview could not resume.");
+      });
+    });
+  }
 }
 
 function makeImage(src, alt, filter, className) {
@@ -506,7 +585,7 @@ function renderCollaborativeFrame(frameEl, frame) {
   } else if (frame.state === "active" || frame.state === "countdown") {
     if (participant === "A") {
       left.className += " video-mirrored";
-      left.appendChild(makeCameraClone(frame.filter));
+      left.appendChild(makeCameraPreview(frame.filter));
       right.className += " placeholder-half";
       right.innerHTML = "<span>Participant B<br>waiting</span>";
       if (frame.state === "countdown") appendCountdown(left);
@@ -518,7 +597,7 @@ function renderCollaborativeFrame(frameEl, frame) {
         left.innerHTML = "<span>Participant A<br>waiting</span>";
       }
       right.className += " video-mirrored";
-      right.appendChild(makeCameraClone(frame.filter));
+      right.appendChild(makeCameraPreview(frame.filter));
       if (frame.state === "countdown") appendCountdown(right);
     }
   } else if (frame.state === "empty") {
@@ -551,11 +630,16 @@ function updateChrome() {
   if (frame?.state === "review") {
     captureButton.disabled = true;
     reviewActions.hidden = false;
+    confirmButton.disabled = Boolean(frame.uploading);
+    confirmButton.textContent = frame.uploading
+      ? "Uploading…"
+      : frame.uploadAttempted ? "Retry upload" : "Confirm";
+    retakeButton.disabled = Boolean(frame.uploadAttempted);
   } else if (frame?.state === "error") {
     captureButton.disabled = true;
     reviewActions.hidden = true;
   } else if (frame?.state === "active") {
-    captureButton.disabled = !stream;
+    captureButton.disabled = !cameraReady || !isUsableVideoFrame(videoEl);
     reviewActions.hidden = true;
   } else {
     if (activeIndex < 0) captureButton.disabled = true;
@@ -581,14 +665,28 @@ function editCompletedFrame(index) {
 }
 
 function beginCountdown() {
-  if (!stream || frames[activeIndex]?.state !== "active") return;
-  const frame = frames[activeIndex];
+  if (!stream || activeIndex < 0 ||
+      !canStartCountdown(cameraReady, videoEl, frames[activeIndex]?.state)) {
+    captureHint.textContent = "The camera is still connecting. Wait for the live preview and retry.";
+    captureButton.disabled = true;
+    return;
+  }
+  const frameIndex = activeIndex;
+  const frame = frames[frameIndex];
+  frame.filter = selectedFilter;
+  frame.pendingFilter = selectedFilter;
   frame.state = "countdown";
+  markLocalStateChange();
   captureButton.disabled = true;
   let count = 3;
+  clearInterval(countdownTimer);
   render();
 
   const countdown = () => {
+    if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") {
+      clearInterval(countdownTimer);
+      return;
+    }
     const overlay = document.getElementById("countdownOverlay");
     if (overlay) {
       overlay.textContent = count;
@@ -598,7 +696,7 @@ function beginCountdown() {
     }
     if (count === 0) {
       clearInterval(countdownTimer);
-      capturePhoto();
+      void capturePhoto(frameIndex, frame);
       return;
     }
     count -= 1;
@@ -628,19 +726,6 @@ function drawCoverVideo(ctx, source, x, y, width, height) {
   ctx.scale(-1, 1);
   ctx.drawImage(source, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, width, height);
   ctx.restore();
-}
-
-function drawPlaceholder(ctx, x, y, width, height) {
-  ctx.fillStyle = "#d7dad1";
-  ctx.fillRect(x, y, width, height);
-  ctx.beginPath();
-  ctx.arc(x + width / 2, y + height * 0.42, width * 0.07, 0, Math.PI * 2);
-  ctx.fillStyle = "#eceee8";
-  ctx.fill();
-  ctx.fillStyle = "#8e8b82";
-  ctx.font = "16px sans-serif";
-  ctx.textAlign = "center";
-  ctx.fillText("WAITING", x + width / 2, y + height * 0.68);
 }
 
 function applyFilterToCanvas(ctx, filter) {
@@ -691,91 +776,53 @@ function applyFilterToCanvasRegion(ctx, filter, x, y, width, height) {
   ctx.putImageData(image, x, y);
 }
 
-function capturePhoto() {
-  const frame = frames[activeIndex];
-  if (!frame || frame.state !== "countdown") return;
-
+async function capturePhoto(frameIndex, frame) {
+  if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
   try {
-    const ctx = canvasEl.getContext("2d");
+    await waitForUsableVideoFrame(videoEl, { timeoutMs: 4000, requireFreshFrame: true });
+    if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
+    const filter = frame.pendingFilter || frame.filter;
     if (mode === "classic") {
+      const ctx = canvasEl.getContext("2d");
+      if (!ctx) throw new Error("The photograph canvas is unavailable.");
       canvasEl.width = 600;
       canvasEl.height = 600;
       drawCoverVideo(ctx, videoEl, 0, 0, 600, 600);
+      applyFilterToCanvas(ctx, filter);
+      frame.reviewDataUrl = encodeJpegCanvas(canvasEl);
+      frame.filter = filter;
+      frame.state = "review";
+      captureHint.textContent = "Review your photograph";
     } else {
-      canvasEl.width = 600;
-      canvasEl.height = 300;
-      ctx.fillStyle = "#dedfd8";
-      ctx.fillRect(0, 0, 600, 300);
+      const participantPhoto = captureParticipantSquare(
+        canvasEl,
+        videoEl,
+        filter,
+        drawCoverVideo,
+        applyFilterToCanvasRegion
+      );
+      frame.reviewDataUrl = participantPhoto;
       if (participant === "A") {
-        drawCoverVideo(ctx, videoEl, 0, 0, 300, 300);
-        drawPlaceholder(ctx, 300, 0, 300, 300);
-        applyFilterToCanvasRegion(ctx, selectedFilter, 0, 0, 300, 300);
+        frame.pendingA = participantPhoto;
       } else {
-        if (frame.participantAPhoto || frame.dataA) {
-          const image = new Image();
-          image.onload = () => {
-            drawCoverImage(ctx, image, 0, 0, 300, 300);
-            drawCoverVideo(ctx, videoEl, 300, 0, 300, 300);
-            applyFilterToCanvasRegion(ctx, selectedFilter, 300, 0, 300, 300);
-            finishCollaborativeCapture();
-          };
-          image.src = frame.participantAPhoto || frame.dataA;
-          return;
-        }
-        drawPlaceholder(ctx, 0, 0, 300, 300);
-        drawCoverVideo(ctx, videoEl, 300, 0, 300, 300);
-        applyFilterToCanvasRegion(ctx, selectedFilter, 300, 0, 300, 300);
+        frame.pendingB = participantPhoto;
       }
+      frame.filter = filter;
+      captureHint.textContent = `Review Participant ${participant}'s photograph`;
+      frame.state = "review";
     }
-
-    if (mode === "classic") {
-      applyFilterToCanvas(ctx, selectedFilter);
-      finishClassicCapture();
-    }
-    else finishCollaborativeCapture();
-  } catch (_) {
-    setFrameError("The photograph could not be captured.");
-  }
-
-  function finishClassicCapture() {
-    frame.reviewDataUrl = canvasEl.toDataURL("image/jpeg", 0.92);
-    frame.filter = selectedFilter;
-    frame.state = "review";
-    captureHint.textContent = "Review your photograph";
+    frame.uploadAttempted = false;
+    frame.uploading = false;
+    markLocalStateChange();
     render();
+  } catch (error) {
+    setFrameError(error.message || "The photograph could not be captured.", frameIndex);
   }
-
-  function finishCollaborativeCapture() {
-    frame.reviewDataUrl = canvasEl.toDataURL("image/jpeg", 0.92);
-    if (participant === "A") {
-      const squareCanvas = document.createElement("canvas");
-      squareCanvas.width = 300;
-      squareCanvas.height = 300;
-      squareCanvas.getContext("2d").drawImage(canvasEl, 0, 0, 300, 300, 0, 0, 300, 300);
-      frame.pendingA = squareCanvas.toDataURL("image/jpeg", 0.92);
-    } else {
-      const squareCanvas = document.createElement("canvas");
-      squareCanvas.width = 300;
-      squareCanvas.height = 300;
-      squareCanvas.getContext("2d").drawImage(canvasEl, 300, 0, 300, 300, 0, 0, 300, 300);
-      frame.pendingB = squareCanvas.toDataURL("image/jpeg", 0.92);
-    }
-    frame.filter = selectedFilter;
-    frame.state = "review";
-    captureHint.textContent = `Review Participant ${participant}'s photograph`;
-    render();
-  }
-}
-
-function drawCoverImage(ctx, source, x, y, width, height) {
-  const scale = Math.max(width / source.width, height / source.height);
-  const renderedWidth = source.width * scale;
-  const renderedHeight = source.height * scale;
-  ctx.drawImage(source, x - (renderedWidth - width) / 2, y - (renderedHeight - height) / 2, renderedWidth, renderedHeight);
 }
 
 confirmButton.addEventListener("click", async () => {
-  const frame = frames[activeIndex];
+  const frameIndex = activeIndex;
+  const frame = frames[frameIndex];
   if (!frame || frame.state !== "review") return;
 
   if (mode === "classic") {
@@ -784,18 +831,19 @@ confirmButton.addEventListener("click", async () => {
     frame.filter = selectedFilter;
     advanceToNextFrame();
   } else {
-    confirmButton.disabled = true;
-    confirmButton.textContent = "Uploading…";
+    if (frame.uploading) return;
+    frame.uploading = true;
+    frame.uploadAttempted = true;
+    markLocalStateChange();
+    render();
     try {
       await submitCollaborativePhoto(frame);
     } catch (error) {
-      captureHint.textContent = `Upload failed: ${error.message}`;
-      confirmButton.disabled = false;
-      confirmButton.textContent = "Retry upload";
-    } finally {
-      if (frames[activeIndex]?.state === "review") {
-        confirmButton.disabled = false;
-        if (confirmButton.textContent === "Uploading…") confirmButton.textContent = "Confirm";
+      const currentFrame = frames[frameIndex];
+      if (activeIndex === frameIndex && currentFrame?.state === "review") {
+        currentFrame.uploading = false;
+        captureHint.textContent = `Upload failed: ${error.message}`;
+        render();
       }
     }
     return;
@@ -807,30 +855,77 @@ async function submitCollaborativePhoto(frame) {
   const imageData = participant === "A" ? frame.pendingA : frame.pendingB;
   if (!imageData) throw new Error("The captured photograph is missing.");
 
-  const operationStorageKey = `stillmate-upload:${sessionId}:${participant}:${frame.index + 1}`;
-  let operationId = frame.pendingOperationId || sessionStorage.getItem(operationStorageKey);
-  if (!operationId) operationId = crypto.randomUUID();
-  frame.pendingOperationId = operationId;
-  sessionStorage.setItem(operationStorageKey, operationId);
-
-  await invokePhotoApi({
-    action: "submit-photo",
-    sessionId,
-    token: participantToken,
-    frameNumber: frame.index + 1,
+  const uploadSessionId = sessionId;
+  const uploadParticipant = participant;
+  const uploadToken = participantToken;
+  const frameNumber = frame.index + 1;
+  const filter = frame.pendingFilter || frame.filter;
+  const operationStorageKey = `stillmate-upload:${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
+  const operationId = getStableOperationId(
+    frame,
+    operationStorageKey,
+    sessionStorage,
+    () => crypto.randomUUID()
+  );
+  const uploadContext = {
+    sessionId: uploadSessionId,
+    participant: uploadParticipant,
+    frameNumber,
     operationId,
-    filter: selectedFilter,
+  };
+  const uploadKey = `${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
+
+  await uploadCoordinator.run(uploadKey, () => invokePhotoApi({
+    action: "submit-photo",
+    sessionId: uploadSessionId,
+    token: uploadToken,
+    frameNumber,
+    operationId,
+    filter,
     imageBase64: imageData.slice(imageData.indexOf(",") + 1)
-  });
+  }));
 
   sessionStorage.removeItem(operationStorageKey);
-  frame.state = "empty";
-  frame.reviewDataUrl = null;
-  frame.pendingA = null;
-  frame.pendingB = null;
-  frame.pendingOperationId = null;
-  activeIndex = -1;
-  await loadCollaborativeSession({ startCameraAfter: true });
+  const currentFrame = frames[frameNumber - 1];
+  const currentOperationId = currentFrame?.pendingOperationId;
+  if (!isUploadContextCurrent(uploadContext, {
+    sessionId,
+    participant,
+    frameNumber: activeIndex + 1,
+    operationId: currentOperationId
+  })) {
+    markLocalStateChange();
+    void loadCollaborativeSession({ startCameraAfter: true });
+    return;
+  }
+
+  markLocalStateChange();
+  const progress = applyLocalPhotoConfirmation(
+    frames,
+    uploadParticipant,
+    frameNumber - 1,
+    imageData,
+    filter,
+    selectedFilter
+  );
+
+  participantAFrameIndex = frames.filter(item => item.participantAPhoto).length;
+  participantBFrameIndex = frames.filter(item => item.participantBPhoto).length;
+  activeIndex = progress.nextIndex;
+  collabSessionStatus = progress.status;
+  if (activeIndex >= 0) {
+    captureHint.textContent = "Camera preview is active";
+  } else {
+    if (uploadParticipant === "A") {
+      invitationToken = sessionStorage.getItem(`stillmate-invite:${sessionId}`);
+      showInvitePanel();
+    } else {
+      captureHint.textContent = "Strip complete";
+    }
+  }
+  render();
+  if (activeIndex < 0 && stream) stopCamera();
+  void loadCollaborativeSession({ startCameraAfter: true });
 }
 
 function advanceToNextFrame() {
@@ -851,16 +946,33 @@ function advanceToNextFrame() {
 
 retakeButton.addEventListener("click", () => {
   const frame = frames[activeIndex];
-  if (!frame) return;
+  if (!frame || frame.uploadAttempted) return;
   frame.reviewDataUrl = null;
+  frame.pendingA = null;
+  frame.pendingB = null;
+  frame.pendingFilter = null;
   frame.state = "active";
+  markLocalStateChange();
   captureHint.textContent = "Camera preview is active";
-  captureButton.disabled = !stream;
+  captureButton.disabled = !cameraReady || !isUsableVideoFrame(videoEl);
+  retryButton.hidden = true;
   render();
 });
 
 captureButton.addEventListener("click", beginCountdown);
-retryButton.addEventListener("click", startCamera);
+retryButton.addEventListener("click", () => {
+  const frame = frames[activeIndex];
+  if (cameraReady && stream && frame?.state === "error") {
+    frame.state = "active";
+    frame.error = null;
+    retryButton.hidden = true;
+    captureHint.textContent = "Camera preview is active";
+    markLocalStateChange();
+    render();
+  } else {
+    void startCamera();
+  }
+});
 retrySessionButton.addEventListener("click", async () => {
   retrySessionButton.disabled = true;
   try {
@@ -881,7 +993,11 @@ document.querySelectorAll(".filter-button").forEach(button => {
   button.addEventListener("click", () => {
     selectedFilter = button.dataset.filter;
     const active = getActiveFrame();
-    if (active) active.filter = selectedFilter;
+    if (active) {
+      active.filter = selectedFilter;
+      if (active.state === "active") active.pendingFilter = selectedFilter;
+    }
+    markLocalStateChange();
     render();
   });
 });

@@ -1,0 +1,233 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  captureParticipantSquare,
+  applyLocalPhotoConfirmation,
+  canStartCountdown,
+  createUploadCoordinator,
+  encodeJpegCanvas,
+  getStableOperationId,
+  isUploadContextCurrent,
+  isSessionSnapshotCurrent,
+  isUsableVideoFrame,
+  waitForUsableVideoFrame,
+} from "../../../capture-workflow.js";
+
+function makeStorage() {
+  const values = new Map();
+  return {
+    getItem: key => values.get(key) || null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  };
+}
+
+function makeVideo() {
+  const listeners = new Map();
+  return {
+    readyState: 0,
+    videoWidth: 0,
+    videoHeight: 0,
+    addEventListener(name, callback) {
+      const callbacks = listeners.get(name) || new Set();
+      callbacks.add(callback);
+      listeners.set(name, callbacks);
+    },
+    removeEventListener(name, callback) {
+      listeners.get(name)?.delete(callback);
+    },
+    dispatch(name) {
+      for (const callback of listeners.get(name) || []) callback();
+    },
+  };
+}
+
+function makeJpegCanvas() {
+  return {
+    width: 300,
+    height: 300,
+    toDataURL: () => "data:image/jpeg;base64,/9j/2Q==",
+  };
+}
+
+test("A and B can submit consecutive frames with distinct operation IDs", async () => {
+  const storage = makeStorage();
+  let id = 0;
+  const coordinator = createUploadCoordinator();
+  for (const participant of ["A", "B"]) {
+    for (const frameNumber of [1, 2, 3]) {
+      const frame = {};
+      const key = `stillmate-upload:s:${participant}:${frameNumber}`;
+      const operationId = getStableOperationId(frame, key, storage, () => `op-${++id}`);
+      let uploads = 0;
+      await coordinator.run(key, async () => { uploads += 1; });
+      assert.equal(uploads, 1);
+      assert.equal(frame.pendingOperationId, operationId);
+    }
+  }
+  assert.equal(id, 6);
+});
+
+test("A and B advance to the next frame after every confirmed upload", () => {
+  const frames = Array.from({ length: 3 }, (_, index) => ({
+    index,
+    state: "active",
+    participantAPhoto: null,
+    participantBPhoto: null,
+  }));
+  for (let frameIndex = 0; frameIndex < frames.length; frameIndex += 1) {
+    const progress = applyLocalPhotoConfirmation(
+      frames,
+      "A",
+      frameIndex,
+      `a-photo-${frameIndex + 1}`,
+      "natural",
+      "warm"
+    );
+    assert.equal(progress.nextIndex, frameIndex < 2 ? frameIndex + 1 : -1);
+    assert.equal(progress.status, frameIndex < 2 ? "participant_a_capturing" : "waiting_for_participant_b");
+  }
+  for (let frameIndex = 0; frameIndex < frames.length; frameIndex += 1) {
+    const progress = applyLocalPhotoConfirmation(
+      frames,
+      "B",
+      frameIndex,
+      `b-photo-${frameIndex + 1}`,
+      "faded",
+      "mono"
+    );
+    assert.equal(progress.nextIndex, frameIndex < 2 ? frameIndex + 1 : -1);
+    assert.equal(progress.status, frameIndex < 2 ? "participant_b_capturing" : "completed");
+  }
+});
+
+test("failed upload retries retain the original operation, image, and filter", async () => {
+  const storage = makeStorage();
+  const frame = {};
+  const key = "stillmate-upload:s:A:2";
+  const operationId = getStableOperationId(frame, key, storage, () => "same-operation");
+  const request = {
+    operationId,
+    image: "same-image",
+    filter: "warm",
+  };
+  const coordinator = createUploadCoordinator();
+  let attempts = 0;
+  await assert.rejects(coordinator.run(key, async () => {
+    attempts += 1;
+    throw new Error("offline");
+  }), /offline/);
+  assert.equal(
+    getStableOperationId(frame, key, storage, () => "different-operation"),
+    operationId
+  );
+  await coordinator.run(key, async () => {
+    attempts += 1;
+    return request;
+  });
+  assert.equal(attempts, 2);
+  assert.deepEqual(request, { operationId, image: "same-image", filter: "warm" });
+});
+
+test("duplicate confirmation shares one in-flight upload", async () => {
+  const coordinator = createUploadCoordinator();
+  let uploads = 0;
+  let release;
+  const upload = () => coordinator.run("session:A:1", async () => {
+    uploads += 1;
+    await new Promise(resolve => { release = resolve; });
+  });
+  const first = upload();
+  const second = upload();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(uploads, 1);
+  release();
+  await Promise.all([first, second]);
+});
+
+test("late upload results do not match a newer frame context", () => {
+  const original = {
+    sessionId: "session",
+    participant: "B",
+    frameNumber: 1,
+    operationId: "old",
+  };
+  assert.equal(isUploadContextCurrent(original, { ...original }), true);
+  assert.equal(isUploadContextCurrent(original, { ...original, frameNumber: 2 }), false);
+  assert.equal(isUploadContextCurrent(original, { ...original, operationId: "new" }), false);
+});
+
+test("a session poll started before a local transition is discarded", () => {
+  assert.equal(isSessionSnapshotCurrent(4, 4), true);
+  assert.equal(isSessionSnapshotCurrent(4, 5), false);
+});
+
+test("countdown readiness rejects an uninitialized camera and accepts a ready frame", async () => {
+  const video = makeVideo();
+  assert.equal(isUsableVideoFrame(video), false);
+  assert.equal(canStartCountdown(false, video, "active"), false);
+  assert.equal(canStartCountdown(true, video, "active"), false);
+  const waiting = waitForUsableVideoFrame(video, { timeoutMs: 100 });
+  video.readyState = 2;
+  video.videoWidth = 640;
+  video.videoHeight = 480;
+  video.dispatch("loadeddata");
+  await waiting;
+  assert.equal(isUsableVideoFrame(video), true);
+  assert.equal(canStartCountdown(true, video, "active"), true);
+});
+
+test("camera readiness times out instead of capturing an empty frame", async () => {
+  await assert.rejects(
+    waitForUsableVideoFrame(makeVideo(), { timeoutMs: 5 }),
+    /still connecting/
+  );
+});
+
+test("capture can wait for a fresh camera frame", async () => {
+  let callback;
+  const video = {
+    readyState: 2,
+    videoWidth: 640,
+    videoHeight: 480,
+    requestVideoFrameCallback: handler => {
+      callback = handler;
+      return 1;
+    },
+  };
+  const waiting = waitForUsableVideoFrame(video, {
+    timeoutMs: 100,
+    requireFreshFrame: true,
+  });
+  callback();
+  await waiting;
+});
+
+test("empty or invalid canvas output is rejected", () => {
+  assert.throws(() => encodeJpegCanvas({ width: 0, height: 300, toDataURL: () => "data:," }), /empty/);
+  assert.throws(() => encodeJpegCanvas({ ...makeJpegCanvas(), toDataURL: () => "data:," }), /JPEG/);
+  assert.equal(encodeJpegCanvas(makeJpegCanvas()), "data:image/jpeg;base64,/9j/2Q==");
+});
+
+test("participant square capture uses the local camera without remote-photo retrieval", () => {
+  const calls = [];
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({}),
+    toDataURL: () => "data:image/jpeg;base64,/9j/2Q==",
+  };
+  const video = { readyState: 2, videoWidth: 640, videoHeight: 480 };
+  const dataUrl = captureParticipantSquare(
+    canvas,
+    video,
+    "natural",
+    (...args) => calls.push(["draw", ...args.slice(1)]),
+    (...args) => calls.push(["filter", ...args.slice(1)])
+  );
+  assert.equal(dataUrl, "data:image/jpeg;base64,/9j/2Q==");
+  assert.deepEqual(calls, [
+    ["draw", video, 0, 0, 300, 300],
+    ["filter", "natural", 0, 0, 300, 300],
+  ]);
+});
