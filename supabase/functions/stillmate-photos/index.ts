@@ -433,17 +433,34 @@ Deno.serve(async (request) => {
       }
       if (!isFilter(filter)) throw new ApiError("Invalid photograph filter.", 400);
 
-      const { data: photo, error: updateError } = await admin
+      const { data: existingPhoto, error: readError } = await admin
         .from("stillmate_photos")
-        .update({ display_filter: filter })
+        .select("id, filter, source_is_unfiltered")
         .eq("session_id", session.id)
         .eq("participant", participant)
         .eq("frame_number", frameNumber)
         .eq("status", "submitted")
+        .maybeSingle();
+      if (readError) throw new Error("Could not read the submitted photograph.");
+      if (!existingPhoto) throw new ApiError("Your submitted photograph was not found.", 404);
+      if (existingPhoto.source_is_unfiltered !== true) {
+        throw new ApiError(
+          "This photograph's original is unavailable, so its filter cannot be changed.",
+          409,
+        );
+      }
+
+      const { data: photo, error: updateError } = await admin
+        .from("stillmate_photos")
+        .update({ display_filter: filter })
+        .eq("id", existingPhoto.id)
+        .eq("source_is_unfiltered", true)
         .select("id, filter, display_filter, source_is_unfiltered")
         .maybeSingle();
       if (updateError) throw new Error("Could not save the photograph filter.");
-      if (!photo) throw new ApiError("Your submitted photograph was not found.", 404);
+      if (!photo) {
+        throw new ApiError("This photograph's original is no longer available for editing.", 409);
+      }
       await readSessionState(session.id);
 
       return response({

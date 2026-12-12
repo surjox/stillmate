@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   captureParticipantSquare,
   applyLocalPhotoConfirmation,
+  applyFilterToRgba,
   canStartCountdown,
   calculateExportLayout,
   createFrameModels,
@@ -136,6 +137,23 @@ test("A and B advance to the next frame after every confirmed upload", () => {
     assert.equal(progress.nextIndex, frameIndex < 2 ? frameIndex + 1 : -1);
     assert.equal(progress.status, frameIndex < 2 ? "participant_b_capturing" : "completed");
   }
+});
+
+test("new participant captures retain the unfiltered source and selected filter metadata", () => {
+  const rawPhoto = "data:image/jpeg;base64,unfiltered";
+  const frame = {
+    state: "review",
+    participantAPhoto: null,
+    participantBPhoto: null,
+  };
+
+  applyLocalPhotoConfirmation([frame], "A", 0, rawPhoto, "warm", "natural");
+
+  assert.equal(frame.participantAPhoto, rawPhoto);
+  assert.equal(frame.dataA, rawPhoto);
+  assert.equal(frame.filterA, "warm");
+  assert.equal(frame.uploadFilterA, "warm");
+  assert.equal(frame.sourceIsUnfilteredA, true);
 });
 
 test("failed upload retries retain the original operation, image, and filter", async () => {
@@ -295,8 +313,9 @@ test("participant filter state and export filters stay independent", () => {
   };
   assert.equal(getParticipantPhotoFilter(frame, "A"), "warm");
   assert.equal(getParticipantPhotoFilter(frame, "B"), "mono");
-  assert.equal(getImageFilterForSource("warm", true, "warm"), "warm");
-  assert.equal(getImageFilterForSource("warm", false, "warm"), "natural");
+  assert.equal(getImageFilterForSource("warm", true), "warm");
+  assert.equal(getImageFilterForSource("warm", false), "natural");
+  assert.equal(getImageFilterForSource("mono", false), "natural");
 });
 
 test("all four selected filters are applied by the shared canvas export path", () => {
@@ -321,6 +340,46 @@ test("all four selected filters are applied by the shared canvas export path", (
   assert.equal(getCanvasFilter("mono"), "grayscale(1) contrast(1.08)");
 });
 
+test("filter recipes change actual pixel data without mutating the source", () => {
+  const original = new Uint8ClampedArray([80, 130, 200, 255]);
+  const outputs = ["natural", "warm", "faded", "mono"].map(filter => {
+    const pixels = new Uint8ClampedArray(original);
+    applyFilterToRgba(pixels, filter);
+    assert.equal(pixels[3], 255);
+    return [...pixels];
+  });
+
+  assert.deepEqual([...original], [80, 130, 200, 255]);
+  assert.notDeepEqual(outputs[0], outputs[1]);
+  assert.notDeepEqual(outputs[0], outputs[2]);
+  assert.notDeepEqual(outputs[0], outputs[3]);
+  assert.equal(outputs[3][0], outputs[3][1]);
+  assert.equal(outputs[3][1], outputs[3][2]);
+});
+
+test("canvas export applies pixel filters when CanvasRenderingContext2D.filter is unavailable", () => {
+  const sourcePixels = new Uint8ClampedArray([80, 130, 200, 255]);
+  let exportedPixels;
+  const context = {
+    save() {},
+    restore() {},
+    drawImage() {},
+    getImageData() {
+      return { data: new Uint8ClampedArray(sourcePixels) };
+    },
+    putImageData(imageData) {
+      exportedPixels = [...imageData.data];
+    },
+  };
+
+  drawImageWithFilter(context, {}, 0, 0, 1, 1, "mono");
+
+  assert.notDeepEqual(exportedPixels, [...sourcePixels]);
+  assert.equal(exportedPixels[0], exportedPixels[1]);
+  assert.equal(exportedPixels[1], exportedPixels[2]);
+  assert.equal(exportedPixels[3], 255);
+});
+
 test("editing a captured participant filter preserves the original and updates its export recipe", () => {
   const originalPhoto = "data:image/jpeg;base64,original";
   const frame = {
@@ -339,7 +398,6 @@ test("editing a captured participant filter preserves the original and updates i
   assert.equal(getImageFilterForSource(
     getParticipantPhotoFilter(frame, "A"),
     frame.sourceIsUnfilteredA,
-    frame.uploadFilterA,
   ), "faded");
   assert.equal(getParticipantPhotoFilter(frame, "B"), "mono");
 });

@@ -840,11 +840,6 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .collaborative-half.video-mirrored video { transform: scaleX(-1); }
 .camera-preview.camera-pending { visibility: hidden; }
 
-.filter-natural { filter: none; }
-.filter-warm { filter: sepia(.18) saturate(1.12) brightness(1.03); }
-.filter-faded { filter: sepia(.12) saturate(.72) contrast(.88) brightness(1.08); }
-.filter-mono { filter: grayscale(1) contrast(1.08); }
-
 .frame-number {
   position: absolute;
   z-index: 4;

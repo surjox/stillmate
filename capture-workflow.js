@@ -189,28 +189,95 @@ export function getParticipantPhotoFilter(frame, participant) {
   throw new Error("Unknown participant.");
 }
 
-export function getImageFilterForSource(filter, sourceIsUnfiltered, uploadFilter) {
-  if (sourceIsUnfiltered || filter !== uploadFilter) return filter;
-  return "natural";
+export function getImageFilterForSource(filter, sourceIsUnfiltered) {
+  if (!sourceIsUnfiltered) return "natural";
+  return filter;
 }
 
+const filterRecipes = {
+  natural: { css: "none", operations: [] },
+  warm: {
+    css: "sepia(0.18) saturate(1.12) brightness(1.03)",
+    operations: [["sepia", 0.18], ["saturate", 1.12], ["brightness", 1.03]],
+  },
+  faded: {
+    css: "sepia(0.12) saturate(0.72) contrast(0.88) brightness(1.08)",
+    operations: [["sepia", 0.12], ["saturate", 0.72], ["contrast", 0.88], ["brightness", 1.08]],
+  },
+  mono: {
+    css: "grayscale(1) contrast(1.08)",
+    operations: [["grayscale", 1], ["contrast", 1.08]],
+  },
+};
+
 export function getCanvasFilter(filter) {
-  const filters = {
-    natural: "none",
-    warm: "sepia(0.18) saturate(1.12) brightness(1.03)",
-    faded: "sepia(0.12) saturate(0.72) contrast(0.88) brightness(1.08)",
-    mono: "grayscale(1) contrast(1.08)",
-  };
-  if (!Object.hasOwn(filters, filter)) throw new Error("Unknown photograph filter.");
-  return filters[filter];
+  if (!Object.hasOwn(filterRecipes, filter)) throw new Error("Unknown photograph filter.");
+  const recipe = filterRecipes[filter];
+  return recipe.css;
+}
+
+export function applyFilterToRgba(data, filter) {
+  if (!Object.hasOwn(filterRecipes, filter)) throw new Error("Unknown photograph filter.");
+  const recipe = filterRecipes[filter];
+  if (data.length % 4 !== 0) throw new RangeError("RGBA pixel data must contain complete pixels.");
+
+  for (let index = 0; index < data.length; index += 4) {
+    let red = data[index];
+    let green = data[index + 1];
+    let blue = data[index + 2];
+
+    for (const [operation, amount] of recipe.operations) {
+      if (operation === "brightness") {
+        red *= amount;
+        green *= amount;
+        blue *= amount;
+      } else if (operation === "contrast") {
+        red = (red - 127.5) * amount + 127.5;
+        green = (green - 127.5) * amount + 127.5;
+        blue = (blue - 127.5) * amount + 127.5;
+      } else if (operation === "saturate" || operation === "grayscale") {
+        const redWeight = operation === "grayscale" ? 0.2126 : 0.213;
+        const greenWeight = operation === "grayscale" ? 0.7152 : 0.715;
+        const blueWeight = operation === "grayscale" ? 0.0722 : 0.072;
+        const luminance = redWeight * red + greenWeight * green + blueWeight * blue;
+        const saturation = operation === "grayscale" ? 1 - amount : amount;
+        red = luminance + (red - luminance) * saturation;
+        green = luminance + (green - luminance) * saturation;
+        blue = luminance + (blue - luminance) * saturation;
+      } else if (operation === "sepia") {
+        const sepiaRed = 0.393 * red + 0.769 * green + 0.189 * blue;
+        const sepiaGreen = 0.349 * red + 0.686 * green + 0.168 * blue;
+        const sepiaBlue = 0.272 * red + 0.534 * green + 0.131 * blue;
+        red += (sepiaRed - red) * amount;
+        green += (sepiaGreen - green) * amount;
+        blue += (sepiaBlue - blue) * amount;
+      }
+    }
+
+    data[index] = red;
+    data[index + 1] = green;
+    data[index + 2] = blue;
+  }
+  return data;
 }
 
 export function drawImageWithFilter(context, image, x, y, width, height, filter) {
   const canvasFilter = getCanvasFilter(filter);
   context.save();
   try {
-    context.filter = canvasFilter;
+    if ("filter" in context) {
+      context.filter = canvasFilter;
+      context.drawImage(image, x, y, width, height);
+      return;
+    }
     context.drawImage(image, x, y, width, height);
+    if (filter === "natural") return;
+    if (typeof context.getImageData !== "function" || typeof context.putImageData !== "function") {
+      throw new Error("This browser cannot apply photograph filters to the exported image.");
+    }
+    const pixels = context.getImageData(x, y, width, height);
+    applyFilterToRgba(pixels.data, filter);
+    context.putImageData(pixels, x, y);
   } finally {
     context.restore();
   }

@@ -6,6 +6,7 @@ import {
   createUploadCoordinator,
   drawImageWithFilter,
   formatSessionTimestamp,
+  getCanvasFilter,
   getCoverCrop,
   getImageFilterForSource,
   getParticipantPhotoFilter,
@@ -133,8 +134,9 @@ let editingFrameIndex = -1;
 let editingFilter = "natural";
 let editingParticipant = null;
 let editingSourceIsUnfiltered = true;
-let editingUploadFilter = "natural";
 let editorSaving = false;
+const legacyFilterMessage =
+  "This saved photograph already contains its capture filter. Its unfiltered original is unavailable, so its appearance is preserved and filter editing is disabled.";
 let exportingStrip = false;
 let currentExportBlob = null;
 let currentExportUrl = null;
@@ -574,9 +576,11 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
       const cachedUrl = previous?.[idProperty] === photo.id ? previous[property] : null;
       frame[property] = photo.signed_url || cachedUrl;
       frame[idProperty] = photo.id;
-      frame[`filter${suffix}`] = photo.filter || "natural";
-      frame[`uploadFilter${suffix}`] = photo.upload_filter || photo.filter || "natural";
-      frame[`sourceIsUnfiltered${suffix}`] = photo.source_is_unfiltered === true;
+      const sourceIsUnfiltered = photo.source_is_unfiltered === true;
+      const uploadFilter = photo.upload_filter || photo.filter || "natural";
+      frame[`filter${suffix}`] = sourceIsUnfiltered ? photo.filter || "natural" : uploadFilter;
+      frame[`uploadFilter${suffix}`] = uploadFilter;
+      frame[`sourceIsUnfiltered${suffix}`] = sourceIsUnfiltered;
       if (!frame[property]) throw new Error("A stored photograph is missing its authorized image URL.");
     }
 
@@ -833,7 +837,8 @@ function makeCameraPreview(filter) {
   videoEl.hidden = false;
   videoEl.muted = true;
   videoEl.playsInline = true;
-  videoEl.className = `camera-preview filter-${filter}${cameraReady && isUsableVideoFrame(videoEl) ? "" : " camera-pending"}`;
+  videoEl.className = `camera-preview${cameraReady && isUsableVideoFrame(videoEl) ? "" : " camera-pending"}`;
+  videoEl.style.filter = getCanvasFilter(filter);
   return videoEl;
 }
 
@@ -848,7 +853,6 @@ function getParticipantImageFilter(frame, side) {
   return getImageFilterForSource(
     frame[`filter${side}`] || "natural",
     frame[`sourceIsUnfiltered${side}`] === true,
-    frame[`uploadFilter${side}`] || "natural",
   );
 }
 
@@ -937,7 +941,8 @@ function makeImage(src, alt, filter, className) {
   const img = document.createElement("img");
   img.src = src;
   img.alt = alt;
-  img.className = `${className} filter-${filter}`;
+  img.className = className;
+  img.style.filter = getCanvasFilter(filter);
   img.addEventListener("error", () => {
     if (mode === "collab" && !img.dataset.refreshAttempted) {
       img.dataset.refreshAttempted = "true";
@@ -1172,7 +1177,6 @@ function openPhotoEditor(index, participantToEdit = null) {
     editingParticipant = null;
     editorImage.src = frame.dataUrl;
     editingFilter = frame.filter;
-    editingUploadFilter = frame.filter;
     editingSourceIsUnfiltered = true;
   } else {
     if (participantToEdit !== participant) return;
@@ -1181,7 +1185,6 @@ function openPhotoEditor(index, participantToEdit = null) {
     editingParticipant = participant;
     editorImage.src = photo;
     editingFilter = getParticipantPhotoFilter(frame, participant);
-    editingUploadFilter = frame[`uploadFilter${participant}`] || editingFilter;
     editingSourceIsUnfiltered = frame[`sourceIsUnfiltered${participant}`] === true;
   }
 
@@ -1192,7 +1195,7 @@ function openPhotoEditor(index, participantToEdit = null) {
     : "Changes apply only to this photograph.";
   editorStatus.textContent = editingSourceIsUnfiltered
     ? ""
-    : "This older stored image already includes its capture filter; its untouched source is unavailable.";
+    : legacyFilterMessage;
   editorStatus.classList.toggle("error", false);
   updateEditorPreview();
   photoEditorDialog.showModal();
@@ -1202,14 +1205,16 @@ function updateEditorPreview() {
   const previewFilter = getImageFilterForSource(
     editingFilter,
     editingSourceIsUnfiltered,
-    editingUploadFilter,
   );
-  editorImage.className = `filter-${previewFilter}`;
+  editorImage.style.filter = getCanvasFilter(previewFilter);
+  const canEditFilter = mode !== "collab" || editingSourceIsUnfiltered;
   editorFilterList.querySelectorAll(".filter-button").forEach(button => {
     const selected = button.dataset.filter === editingFilter;
     button.classList.toggle("active", selected);
     button.setAttribute("aria-checked", String(selected));
+    button.disabled = !canEditFilter;
   });
+  editorApplyButton.disabled = !canEditFilter;
 }
 
 function closePhotoEditor() {
@@ -1223,6 +1228,10 @@ function closePhotoEditor() {
 async function applyEditedFilter() {
   const frame = frames[editingFrameIndex];
   if (!frame || editorSaving) return;
+  if (mode === "collab" && !editingSourceIsUnfiltered) {
+    editorStatus.textContent = legacyFilterMessage;
+    return;
+  }
   if (mode === "classic") {
     frame.filter = editingFilter;
     markLocalStateChange();
@@ -1266,7 +1275,7 @@ async function applyEditedFilter() {
     editorStatus.classList.add("error");
   } finally {
     editorSaving = false;
-    editorApplyButton.disabled = false;
+    editorApplyButton.disabled = mode === "collab" && !editingSourceIsUnfiltered;
     editorCancelButton.disabled = false;
     editorCloseButton.disabled = false;
   }
@@ -1594,11 +1603,9 @@ cancelNewSessionButton.addEventListener("click", () => {
 
 editorFilterList.querySelectorAll(".filter-button").forEach(button => {
   button.addEventListener("click", () => {
-    if (editorSaving) return;
+    if (editorSaving || (mode === "collab" && !editingSourceIsUnfiltered)) return;
     editingFilter = button.dataset.filter;
-    editorStatus.textContent = editingSourceIsUnfiltered
-      ? ""
-      : "This older stored image already includes its capture filter; its untouched source is unavailable.";
+    editorStatus.textContent = editingSourceIsUnfiltered ? "" : legacyFilterMessage;
     editorStatus.classList.remove("error");
     updateEditorPreview();
   });
