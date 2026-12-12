@@ -4,7 +4,8 @@ import {
   calculateExportLayout,
   createFrameModels,
   createUploadCoordinator,
-  getCanvasFilter,
+  drawImageWithFilter,
+  formatSessionTimestamp,
   getCoverCrop,
   getImageFilterForSource,
   getParticipantPhotoFilter,
@@ -31,6 +32,15 @@ const framesEl = document.getElementById("frames");
 const photoStripEl = document.getElementById("photoStrip");
 const stripColumnEl = document.querySelector(".strip-column");
 const rightControls = document.querySelector(".right-controls");
+const homeView = document.getElementById("homeView");
+const workspaceView = document.getElementById("workspaceView");
+const homeLink = document.getElementById("homeLink");
+const openBoothHeader = document.getElementById("openBoothHeader");
+const homeClassicButton = document.getElementById("homeClassicButton");
+const homeTogetherButton = document.getElementById("homeTogetherButton");
+const classicCardButton = document.getElementById("classicCardButton");
+const togetherCardButton = document.getElementById("togetherCardButton");
+const togetherGuide = document.getElementById("togetherGuide");
 const videoEl = document.getElementById("cameraVideo");
 const canvasEl = document.getElementById("captureCanvas");
 const captureButton = document.getElementById("captureButton");
@@ -70,6 +80,19 @@ const editorStatus = document.getElementById("editorStatus");
 const editorApplyButton = document.getElementById("editorApplyButton");
 const editorCancelButton = document.getElementById("editorCancelButton");
 const editorCloseButton = document.getElementById("editorCloseButton");
+const printDialog = document.getElementById("printDialog");
+const printCloseButton = document.getElementById("printCloseButton");
+const paperViewport = document.getElementById("paperViewport");
+const paperFeed = document.getElementById("paperFeed");
+const paperTrack = document.getElementById("paperTrack");
+const printingStrip = document.getElementById("printingStrip");
+const finishedStripWrap = document.getElementById("finishedStripWrap");
+const finishedStrip = document.getElementById("finishedStrip");
+const printStatus = document.getElementById("printStatus");
+const downloadStripButton = document.getElementById("downloadStripButton");
+const shareStripButton = document.getElementById("shareStripButton");
+const printStripButton = document.getElementById("printStripButton");
+const printAgainButton = document.getElementById("printAgainButton");
 
 let frameCount = normalizeFrameCount(frameCountSelect.value);
 const defaultFrameCount = normalizeFrameCount(
@@ -112,6 +135,12 @@ let editingParticipant = null;
 let editingSourceIsUnfiltered = true;
 let editingUploadFilter = "natural";
 let editorSaving = false;
+let exportingStrip = false;
+let currentExportBlob = null;
+let currentExportUrl = null;
+let currentExportFilename = "stillmate-photo-strip.jpg";
+let printAnimationTimers = [];
+let printSequenceActive = false;
 const uploadCoordinator = createUploadCoordinator();
 let mobileDockObserver = null;
 
@@ -122,26 +151,12 @@ participantToken = fragmentParams.get("token") || urlParams.get("token");
 mode = sessionId && participantToken ? "collab" : mode;
 collaborationStage = mode === "collab" ? "loading" : "classic";
 frameCountSelect.disabled = mode === "collab";
+const startsInWorkspace = Boolean(sessionId && participantToken);
+homeView.hidden = startsInWorkspace;
+workspaceView.hidden = !startsInWorkspace;
+document.body.classList.toggle("home-mode", !startsInWorkspace);
 
 setSessionTimestamp(sessionTimestamp);
-
-function formatSessionTimestamp(timestamp) {
-  const date = new Date(timestamp);
-  if (Number.isNaN(date.getTime())) throw new Error("The session timestamp is invalid.");
-  const time = new Intl.DateTimeFormat("en-GB", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hourCycle: "h23",
-    timeZone: "UTC"
-  }).format(date);
-  const dateLabel = new Intl.DateTimeFormat("en-US", {
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-    timeZone: "UTC"
-  }).format(date);
-  return `${time} · ${dateLabel}`;
-}
 
 function setSessionTimestamp(timestamp) {
   sessionTimestamp = timestamp;
@@ -158,7 +173,7 @@ function applyTheme(theme, persist = false) {
   themeToggle.setAttribute("aria-pressed", String(theme === "dark"));
   themeToggle.title = `Switch to ${nextTheme} mode`;
   document.querySelector('meta[name="theme-color"]').content =
-    theme === "dark" ? "#111214" : "#F7F6F2";
+    theme === "dark" ? "#211B1A" : "#F5F0E8";
   if (persist) {
     try {
       localStorage.setItem("stillmate-theme", theme);
@@ -234,8 +249,127 @@ function ensureActiveFrameVisible(index = activeIndex) {
   });
 }
 
+function showWorkspace() {
+  homeView.hidden = true;
+  workspaceView.hidden = false;
+  document.body.classList.remove("home-mode");
+  startSessionTimer();
+  updateMobileDockSpace();
+}
+
+function showHome() {
+  if (photoEditorDialog.open || printDialog.open) return;
+  stopCamera();
+  stopSessionPolling();
+  clearInterval(sessionTimer);
+  workspaceView.hidden = true;
+  homeView.hidden = false;
+  togetherGuide.hidden = true;
+  document.body.classList.add("home-mode");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function markModeSelection(selectedMode) {
+  document.querySelectorAll(".mode-option").forEach(option => {
+    const isActive = option.dataset.mode === selectedMode;
+    option.classList.toggle("active", isActive);
+    option.setAttribute("aria-checked", String(isActive));
+  });
+}
+
+async function setMode(nextMode) {
+  if (nextMode === mode) return;
+  mode = nextMode;
+  markModeSelection(mode);
+  sessionLabel.textContent = mode === "classic" ? "CLASSIC BOOTH" : "TOGETHER, APART";
+  if (mode === "collab") {
+    if (sessionId && participantToken) {
+      collaborationStage = "loading";
+      sessionSyncFailed = false;
+      frameCountSelect.disabled = true;
+      makeFrames();
+      render();
+      await loadCollaborativeSession();
+      subscribeToCollaborativeSession();
+      return;
+    }
+
+    pendingFrameCount = frameCount;
+    frameCountSelect.value = String(pendingFrameCount);
+    frameCountSelect.disabled = false;
+    collaborationStage = "setup";
+    sessionCreationError = "";
+    stopCamera();
+    makeFrames();
+    captureHint.textContent = "Choose a frame count, then start your session.";
+    render();
+    return;
+  }
+
+  stopSessionPolling();
+  collaborationStage = "classic";
+  frameCount = pendingFrameCount;
+  frameCountSelect.value = String(frameCount);
+  frameCountSelect.disabled = false;
+  setSessionTimestamp(new Date().toISOString());
+  activeIndex = 0;
+  makeFrames();
+  render();
+  if (!stream) void startCamera();
+}
+
+async function enterExperience(selectedMode) {
+  showWorkspace();
+  if (mode !== selectedMode) {
+    await setMode(selectedMode);
+    return;
+  }
+
+  markModeSelection(mode);
+  if (mode === "classic") {
+    sessionLabel.textContent = "CLASSIC BOOTH";
+    render();
+    if (activeIndex >= 0 && !stream) void startCamera();
+    return;
+  }
+
+  sessionLabel.textContent = "TOGETHER, APART";
+  if (sessionId && participantToken) {
+    collaborationStage = "loading";
+    sessionSyncFailed = false;
+    await loadCollaborativeSession();
+    subscribeToCollaborativeSession();
+  } else {
+    collaborationStage = "setup";
+    render();
+  }
+}
+
+homeLink.addEventListener("click", event => {
+  event.preventDefault();
+  showHome();
+});
+openBoothHeader.addEventListener("click", event => {
+  event.preventDefault();
+  void enterExperience("classic");
+});
+homeClassicButton.addEventListener("click", () => void enterExperience("classic"));
+classicCardButton.addEventListener("click", () => void enterExperience("classic"));
+homeTogetherButton.addEventListener("click", () => void enterExperience("collab"));
+togetherCardButton.addEventListener("click", () => void enterExperience("collab"));
+
 function markLocalStateChange() {
   localStateRevision += 1;
+}
+
+function canExportCurrentStrip() {
+  const classicComplete = mode === "classic" &&
+    frames.length === frameCount &&
+    frames.every(item => item.state === "completed");
+  const participantAComplete = participantAFrameIndex === frameCount;
+  const collaborativeComplete = participantAComplete && participantBFrameIndex === frameCount;
+  return classicComplete || (mode === "collab" && participantAComplete &&
+    (participant === "A" || collaborativeComplete));
 }
 
 function startSessionTimer() {
@@ -922,14 +1056,22 @@ function renderCollaborativeFrame(frameEl, frame) {
 
 function updateChrome() {
   const frame = getActiveFrame();
+  togetherGuide.hidden = mode !== "collab" || !homeView.hidden;
+  const guideCurrentStep = mode !== "collab" ? -1
+    : collaborationStage === "setup" || collaborationStage === "loading" ? 0
+      : collaborationStage === "waiting_for_b" && participant === "A" ? 2
+        : participant === "B" || collaborationStage === "completed" ? 3
+          : 1;
+  togetherGuide.querySelectorAll("li").forEach((item, index) => {
+    item.classList.toggle("is-complete", index < guideCurrentStep);
+    item.classList.toggle("is-current", index === guideCurrentStep);
+  });
   const classicComplete = mode === "classic" &&
     frames.length === frameCount &&
     frames.every(item => item.state === "completed");
   const participantAComplete = participantAFrameIndex === frameCount;
   const collaborativeComplete = participantAComplete && participantBFrameIndex === frameCount;
-  const canExport = classicComplete ||
-    (mode === "collab" && participantAComplete &&
-      (participant === "A" || collaborativeComplete));
+  const canExport = canExportCurrentStrip();
   const setup = mode === "collab" && collaborationStage === "setup";
   const loading = mode === "collab" && collaborationStage === "loading";
   const waiting = mode === "collab" &&
@@ -977,7 +1119,7 @@ function updateChrome() {
     participant === "A" &&
     Boolean(invitationToken));
   exportButton.hidden = !canExport;
-  exportButton.disabled = !canExport;
+  exportButton.disabled = !canExport || exportingStrip;
 
   if (setup) {
     frameStatus.textContent = `${pendingFrameCount} FRAMES SELECTED`;
@@ -1490,50 +1632,7 @@ document.querySelectorAll(".filter-button").forEach(button => {
 });
 
 document.querySelectorAll(".mode-option").forEach(button => {
-  button.addEventListener("click", async () => {
-    if (button.dataset.mode === mode) return;
-    mode = button.dataset.mode;
-    document.querySelectorAll(".mode-option").forEach(option => {
-      const isActive = option === button;
-      option.classList.toggle("active", isActive);
-      option.setAttribute("aria-checked", String(isActive));
-    });
-    sessionLabel.textContent = mode === "classic" ? "CLASSIC BOOTH" : "TOGETHER, APART";
-    if (mode === "collab") {
-      if (sessionId && participantToken) {
-        collaborationStage = "loading";
-        sessionSyncFailed = false;
-        frameCountSelect.disabled = true;
-        makeFrames();
-        render();
-        await loadCollaborativeSession();
-        subscribeToCollaborativeSession();
-        return;
-      }
-
-      pendingFrameCount = frameCount;
-      frameCountSelect.value = String(pendingFrameCount);
-      frameCountSelect.disabled = false;
-      collaborationStage = "setup";
-      sessionCreationError = "";
-      stopCamera();
-      makeFrames();
-      captureHint.textContent = "Choose a frame count, then start your session.";
-      render();
-      return;
-    }
-
-    stopSessionPolling();
-    collaborationStage = "classic";
-    frameCount = pendingFrameCount;
-    frameCountSelect.value = String(frameCount);
-    frameCountSelect.disabled = false;
-    setSessionTimestamp(new Date().toISOString());
-    activeIndex = 0;
-    makeFrames();
-    render();
-    if (!stream) void startCamera();
-  });
+  button.addEventListener("click", () => void setMode(button.dataset.mode));
 });
 
 frameCountSelect.addEventListener("change", () => {
@@ -1565,15 +1664,22 @@ document.getElementById("fullscreenButton").addEventListener("click", async () =
 });
 
 exportButton.addEventListener("click", async () => {
+  if (exportingStrip) return;
+  exportingStrip = true;
+  exportButton.disabled = true;
   try {
+    const exportMode = mode;
+    const exportFrames = frames.map(frame => ({ ...frame }));
+    const exportFrameCount = frameCount;
+    const exportTimestamp = sessionTimestamp;
+    const caption = captionInput.value.trim();
+    const includeTimestamp = showTimestampToggle.checked;
     if (document.fonts?.ready) await document.fonts.ready;
     const deviceMemory = navigator.deviceMemory || 4;
     const maxPixels = deviceMemory <= 2 ? 9_000_000 : deviceMemory <= 4 ? 14_000_000 : 20_000_000;
-    const caption = captionInput.value.trim();
-    const includeTimestamp = showTimestampToggle.checked;
     const layout = calculateExportLayout(
-      frameCount,
-      mode,
+      exportFrameCount,
+      exportMode,
       maxPixels,
       includeTimestamp,
       caption.length > 0
@@ -1598,7 +1704,7 @@ exportButton.addEventListener("click", async () => {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(
-        formatSessionTimestamp(sessionTimestamp),
+        formatSessionTimestamp(exportTimestamp),
         layout.width / layout.scale / 2,
         layout.padding + layout.headerHeight / 2,
         layout.contentWidth
@@ -1606,16 +1712,16 @@ exportButton.addEventListener("click", async () => {
     }
 
     const frameTop = layout.padding + layout.headerHeight + layout.headerGap;
-    for (let i = 0; i < frameCount; i += 1) {
+    for (let i = 0; i < exportFrameCount; i += 1) {
       const y = frameTop + i * (layout.frameHeight + layout.frameGap);
-      if (mode === "classic") {
-        const image = await loadExportImage(frames[i].dataUrl);
-        drawExportPhoto(ctx, image, layout.padding, y, layout.contentWidth, layout.frameHeight, frames[i].filter);
+      if (exportMode === "classic") {
+        const image = await loadExportImage(exportFrames[i].dataUrl);
+        drawExportPhoto(ctx, image, layout.padding, y, layout.contentWidth, layout.frameHeight, exportFrames[i].filter);
         ctx.strokeRect(layout.padding, y, layout.contentWidth, layout.frameHeight);
       } else {
         const participantWidth = layout.contentWidth / 2;
-        const photoA = frames[i].participantAPhoto || frames[i].dataA;
-        const photoB = frames[i].participantBPhoto || frames[i].dataB;
+        const photoA = exportFrames[i].participantAPhoto || exportFrames[i].dataA;
+        const photoB = exportFrames[i].participantBPhoto || exportFrames[i].dataB;
         if (photoA) {
           const imageA = await loadExportImage(photoA);
           drawExportPhoto(
@@ -1625,7 +1731,7 @@ exportButton.addEventListener("click", async () => {
             y,
             participantWidth,
             layout.frameHeight,
-            getParticipantImageFilter(frames[i], "A"),
+            getParticipantImageFilter(exportFrames[i], "A"),
           );
         } else {
           drawMissingCollaborativeHalf(ctx, layout.padding, y, participantWidth, layout.frameHeight);
@@ -1639,7 +1745,7 @@ exportButton.addEventListener("click", async () => {
             y,
             participantWidth,
             layout.frameHeight,
-            getParticipantImageFilter(frames[i], "B"),
+            getParticipantImageFilter(exportFrames[i], "B"),
           );
         } else {
           drawMissingCollaborativeHalf(
@@ -1656,11 +1762,11 @@ exportButton.addEventListener("click", async () => {
 
     if (caption) {
       ctx.fillStyle = "#24231f";
-      ctx.font = '42px "Libre Baskerville", Georgia, serif';
+      ctx.font = '42px "DM Serif Display", Georgia, serif';
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
-      const footerTop = frameTop + frameCount * layout.frameHeight +
-        (frameCount - 1) * layout.frameGap + layout.footerGap;
+      const footerTop = frameTop + exportFrameCount * layout.frameHeight +
+        (exportFrameCount - 1) * layout.frameGap + layout.footerGap;
       const lines = wrapCaption(ctx, caption, layout.contentWidth - 70, 3);
       const lineHeight = 54;
       const captionHeight = lines.length * lineHeight;
@@ -1677,22 +1783,186 @@ exportButton.addEventListener("click", async () => {
         0.96
       );
     });
-    const objectUrl = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.download = `stillmate-${mode}-strip.jpg`;
-    link.href = objectUrl;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
+    if (currentExportUrl) URL.revokeObjectURL(currentExportUrl);
+    currentExportBlob = blob;
+    currentExportUrl = URL.createObjectURL(blob);
+    currentExportFilename = `stillmate-${exportMode}-strip.jpg`;
+    await preparePrintImage();
+    openPrintDialog();
   } catch (error) {
     captureHint.textContent = `Export failed: ${error.message}`;
+  } finally {
+    exportingStrip = false;
+    exportButton.disabled = !canExportCurrentStrip();
   }
 });
 
+async function preparePrintImage() {
+  printingStrip.src = currentExportUrl;
+  finishedStrip.src = currentExportUrl;
+  await Promise.all([printingStrip.decode(), finishedStrip.decode()]);
+
+  const isMobile = window.matchMedia("(max-width: 760px)").matches;
+  const maxHeight = isMobile
+    ? Math.min(440, Math.max(190, window.innerHeight * (window.innerHeight < 620 ? 0.34 : 0.43)))
+    : Math.min(440, Math.max(220, window.innerHeight * 0.48));
+  const maxWidth = Math.min(isMobile ? 150 : 170, window.innerWidth * 0.42);
+  const scale = Math.min(
+    1,
+    maxWidth / printingStrip.naturalWidth,
+    maxHeight / printingStrip.naturalHeight,
+  );
+  const width = Math.max(1, Math.round(printingStrip.naturalWidth * scale));
+  const height = Math.max(1, Math.round(printingStrip.naturalHeight * scale));
+  paperViewport.style.width = `${width}px`;
+  paperViewport.style.setProperty("--paper-height", `${height}px`);
+  finishedStripWrap.style.width = `${width}px`;
+  printDialog.style.setProperty(
+    "--fall-distance",
+    isMobile ? "40px" : "48px",
+  );
+}
+
+function openPrintDialog() {
+  if (printSequenceActive) return;
+  clearPrintAnimation();
+  printSequenceActive = true;
+  paperFeed.style.transition = "none";
+  finishedStripWrap.hidden = true;
+  printDialog.classList.remove("is-printing", "is-hanging", "is-falling", "is-ready");
+  paperFeed.getBoundingClientRect();
+  printStatus.textContent = "Waking up the little photo printer…";
+  if (!printDialog.open) printDialog.showModal();
+
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    paperFeed.style.removeProperty("transition");
+    finishPrintAnimation();
+    return;
+  }
+
+  requestAnimationFrame(() => {
+    paperFeed.style.removeProperty("transition");
+    requestAnimationFrame(() => {
+      if (!printSequenceActive || !printDialog.open) return;
+      printDialog.classList.add("is-printing");
+      printStatus.textContent = "Your strip is printing…";
+    });
+  });
+}
+
+paperFeed.addEventListener("transitionend", event => {
+  if (
+    event.target !== paperFeed ||
+    event.propertyName !== "transform" ||
+    !printSequenceActive ||
+    !printDialog.classList.contains("is-printing")
+  ) return;
+
+  printDialog.classList.remove("is-printing");
+  printDialog.classList.add("is-hanging");
+  printStatus.textContent = "The whole strip is ready to drop…";
+  printAnimationTimers.push(setTimeout(() => {
+    if (!printSequenceActive || !printDialog.open || !printDialog.classList.contains("is-hanging")) return;
+    printDialog.classList.remove("is-hanging");
+    printDialog.classList.add("is-falling");
+    printStatus.textContent = "Your print is landing…";
+  }, 180));
+});
+
+paperTrack.addEventListener("animationend", event => {
+  if (
+    event.target === paperTrack &&
+    event.animationName === "strip-fall" &&
+    printSequenceActive &&
+    printDialog.classList.contains("is-falling")
+  ) finishPrintAnimation();
+});
+
+paperViewport.addEventListener("transitionend", event => {
+  if (
+    event.target === paperViewport &&
+    event.propertyName === "opacity" &&
+    printDialog.classList.contains("is-ready") &&
+    printDialog.classList.contains("is-falling")
+  ) printDialog.classList.remove("is-falling");
+});
+
+function finishPrintAnimation() {
+  clearPrintAnimation();
+  printSequenceActive = false;
+  const preserveFallingPosition = printDialog.classList.contains("is-falling");
+  printDialog.classList.remove("is-printing", "is-hanging");
+  if (!preserveFallingPosition) printDialog.classList.remove("is-falling");
+  printDialog.classList.add("is-ready");
+  finishedStripWrap.hidden = false;
+  printStatus.textContent = "A little memory, ready to keep.";
+}
+
+function clearPrintAnimation() {
+  printAnimationTimers.forEach(timer => clearTimeout(timer));
+  printAnimationTimers = [];
+}
+
+function closePrintDialog() {
+  clearPrintAnimation();
+  printSequenceActive = false;
+  if (printDialog.open) printDialog.close();
+}
+
+function downloadExportedStrip() {
+  if (!currentExportUrl) return;
+  const link = document.createElement("a");
+  link.download = currentExportFilename;
+  link.href = currentExportUrl;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+  }
+}
+
+printCloseButton.addEventListener("click", closePrintDialog);
+printAgainButton.addEventListener("click", closePrintDialog);
+printDialog.addEventListener("cancel", event => {
+  event.preventDefault();
+  closePrintDialog();
+});
+downloadStripButton.addEventListener("click", downloadExportedStrip);
+shareStripButton.addEventListener("click", async () => {
+  if (!currentExportBlob) return;
+  try {
+    if (typeof File !== "function") {
+      printStatus.textContent = "File sharing is not available here. Download your strip instead.";
+      return;
+    }
+    const file = new File([currentExportBlob], currentExportFilename, { type: "image/jpeg" });
+    if (navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file], title: "My Stillmate photo strip" });
+    } else {
+      printStatus.textContent = "File sharing is not available here. Download your strip instead.";
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") {
+      printStatus.textContent = "The strip could not be shared. You can still download it.";
+    }
+  }
+});
+printStripButton.addEventListener("click", async () => {
+  if (!currentExportUrl) return;
+  printStatus.textContent = "Preparing your strip for printing…";
+  try {
+    await finishedStrip.decode();
+  } catch {
+    printStatus.textContent = "The strip could not be prepared for printing. Download it instead.";
+    return;
+  }
+  finishPrintAnimation();
+  window.print();
+});
+
 function drawExportPhoto(ctx, image, x, y, width, height, filter) {
-  ctx.save();
-  ctx.filter = getCanvasFilter(filter);
-  ctx.drawImage(image, x, y, width, height);
-  ctx.restore();
+  drawImageWithFilter(ctx, image, x, y, width, height, filter);
 }
 
 function drawMissingCollaborativeHalf(ctx, x, y, width, height) {
@@ -1761,8 +2031,8 @@ document.querySelectorAll(".mode-option").forEach(option => {
   option.classList.toggle("active", isActive);
   option.setAttribute("aria-checked", String(isActive));
 });
-startSessionTimer();
-if (mode === "collab" && sessionId && participantToken) {
+if (startsInWorkspace && mode === "collab" && sessionId && participantToken) {
+  startSessionTimer();
   invitePanel.hidden = true;
   frames = Array.from({ length: frameCount }, (_, index) => ({
     index,
@@ -1778,6 +2048,7 @@ if (mode === "collab" && sessionId && participantToken) {
   }));
   render();
   void loadCollaborativeSession().then(() => subscribeToCollaborativeSession());
-} else {
-  startCamera();
+} else if (startsInWorkspace) {
+  startSessionTimer();
+  void startCamera();
 }

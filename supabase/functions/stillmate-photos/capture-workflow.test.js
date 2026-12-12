@@ -7,7 +7,9 @@ import {
   calculateExportLayout,
   createFrameModels,
   createUploadCoordinator,
+  drawImageWithFilter,
   encodeJpegCanvas,
+  formatSessionTimestamp,
   getCanvasFilter,
   getCoverCrop,
   getImageFilterForSource,
@@ -66,6 +68,23 @@ test("frame selection supports every configured session size", () => {
   for (const invalid of [0, 1, 7, 2.5, "invalid"]) {
     assert.throws(() => normalizeFrameCount(invalid), /2 and 6/);
   }
+});
+
+test("session timestamps display the same instant in the user's timezone", () => {
+  const timestamp = "2026-12-13T00:00:00.000Z";
+  assert.equal(formatSessionTimestamp(timestamp, "Asia/Dhaka"), "13 DEC 2026 · 06:00 AM");
+  assert.equal(formatSessionTimestamp(timestamp, "Asia/Kolkata"), "13 DEC 2026 · 05:30 AM");
+  assert.equal(formatSessionTimestamp(timestamp, "Europe/London"), "13 DEC 2026 · 12:00 AM");
+  assert.equal(formatSessionTimestamp(timestamp, "America/New_York"), "12 DEC 2026 · 07:00 PM");
+  assert.equal(
+    formatSessionTimestamp("2026-07-01T00:00:00.000Z", "Europe/London"),
+    "01 JUL 2026 · 01:00 AM",
+  );
+  assert.equal(
+    formatSessionTimestamp("2026-07-01T00:00:00.000Z", "America/New_York"),
+    "30 JUN 2026 · 08:00 PM",
+  );
+  assert.throws(() => formatSessionTimestamp("not-a-date", "Asia/Dhaka"), /timestamp is invalid/);
 });
 
 test("A and B can submit consecutive frames with distinct operation IDs", async () => {
@@ -278,7 +297,51 @@ test("participant filter state and export filters stay independent", () => {
   assert.equal(getParticipantPhotoFilter(frame, "B"), "mono");
   assert.equal(getImageFilterForSource("warm", true, "warm"), "warm");
   assert.equal(getImageFilterForSource("warm", false, "warm"), "natural");
+});
+
+test("all four selected filters are applied by the shared canvas export path", () => {
+  const filters = {
+    natural: "none",
+    warm: "sepia(0.18) saturate(1.12) brightness(1.03)",
+    faded: "sepia(0.12) saturate(0.72) contrast(0.88) brightness(1.08)",
+    mono: "grayscale(1) contrast(1.08)",
+  };
+  for (const [filter, expectedCanvasFilter] of Object.entries(filters)) {
+    let activeFilter = null;
+    let appliedFilter = null;
+    const context = {
+      save() {},
+      restore() {},
+      set filter(value) { activeFilter = value; },
+      drawImage() { appliedFilter = activeFilter; },
+    };
+    drawImageWithFilter(context, {}, 0, 0, 10, 10, filter);
+    assert.equal(appliedFilter, expectedCanvasFilter);
+  }
   assert.equal(getCanvasFilter("mono"), "grayscale(1) contrast(1.08)");
+});
+
+test("editing a captured participant filter preserves the original and updates its export recipe", () => {
+  const originalPhoto = "data:image/jpeg;base64,original";
+  const frame = {
+    participantAPhoto: originalPhoto,
+    filterA: "warm",
+    uploadFilterA: "warm",
+    sourceIsUnfilteredA: true,
+    participantBPhoto: "data:image/jpeg;base64,other",
+    filterB: "mono",
+    uploadFilterB: "mono",
+    sourceIsUnfilteredB: true,
+  };
+  frame.filterA = "faded";
+  assert.equal(frame.participantAPhoto, originalPhoto);
+  assert.equal(getParticipantPhotoFilter(frame, "A"), "faded");
+  assert.equal(getImageFilterForSource(
+    getParticipantPhotoFilter(frame, "A"),
+    frame.sourceIsUnfilteredA,
+    frame.uploadFilterA,
+  ), "faded");
+  assert.equal(getParticipantPhotoFilter(frame, "B"), "mono");
 });
 
 test("export canvas stays high resolution within the pixel budget", () => {

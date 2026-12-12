@@ -8,6 +8,25 @@ export function normalizeFrameCount(value) {
   return frameCount;
 }
 
+export function formatSessionTimestamp(timestamp, timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) throw new Error("The session timestamp is invalid.");
+  const localDate = new Intl.DateTimeFormat("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone,
+  }).format(date).toUpperCase();
+  const timeParts = new Intl.DateTimeFormat("en-US", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h12",
+    timeZone,
+  }).formatToParts(date);
+  const localTime = timeParts.map(part => part.value).join("").replace(/\u202f/g, " ");
+  return `${localDate} · ${localTime}`;
+}
+
 export function createFrameModels(frameCount) {
   return Array.from({ length: normalizeFrameCount(frameCount) }, (_, index) => ({
     index,
@@ -184,6 +203,17 @@ export function getCanvasFilter(filter) {
   };
   if (!Object.hasOwn(filters, filter)) throw new Error("Unknown photograph filter.");
   return filters[filter];
+}
+
+export function drawImageWithFilter(context, image, x, y, width, height, filter) {
+  const canvasFilter = getCanvasFilter(filter);
+  context.save();
+  try {
+    context.filter = canvasFilter;
+    context.drawImage(image, x, y, width, height);
+  } finally {
+    context.restore();
+  }
 }
 
 export function getStableOperationId(frame, storageKey, storage, createId) {

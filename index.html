@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#F7F6F2" />
+    <meta name="theme-color" content="#F5F0E8" />
     <meta name="referrer" content="no-referrer" />
     <title>Stillmate — Photo Booth</title>
     <script>
@@ -24,18 +24,23 @@
     </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600&family=Libre+Baskerville:ital@0;1&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Serif+Display:ital@0;1&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <main class="app-shell">
       <header class="topbar">
-        <a class="brand" href="#" aria-label="Stillmate home">
+        <a class="brand" href="#home" id="homeLink" aria-label="Stillmate home">
           <span class="brand-mark" aria-hidden="true">
             <span></span><span></span>
           </span>
           <span>Stillmate</span>
         </a>
+
+        <nav class="site-nav" aria-label="Homepage navigation">
+          <a href="#howItWorks">How it works</a>
+          <a class="topbar-cta" href="#booth" id="openBoothHeader">Open the booth <span aria-hidden="true">↗</span></a>
+        </nav>
 
         <div class="session-controls">
           <div class="mode-switch" role="radiogroup" aria-label="Photo mode">
@@ -61,7 +66,101 @@
         </div>
       </header>
 
-      <section class="booth" aria-label="Photo strip capture booth">
+      <nav class="together-guide" id="togetherGuide" aria-label="Together, Apart workflow" hidden>
+        <span class="together-guide-label">HOW IT WORKS</span>
+        <ol>
+          <li><b>01</b><span>Create a session</span></li>
+          <li><b>02</b><span>Capture your photographs</span></li>
+          <li><b>03</b><span>Share the invitation link</span></li>
+          <li><b>04</b><span>Let your person complete the other half</span></li>
+        </ol>
+      </nav>
+
+      <section class="home-view" id="homeView" aria-labelledby="heroTitle">
+        <div class="hero">
+          <div class="hero-copy">
+            <p class="eyebrow hero-kicker"><span class="kicker-dot"></span> A little analog magic, made digital</p>
+            <h1 id="heroTitle">Little moments.<br /><em>Forever in frames.</em></h1>
+            <p class="hero-description">A pocket-sized photo booth for the people and moments you want to keep close.</p>
+            <div class="hero-actions">
+              <button class="button-primary hero-primary" id="homeClassicButton" type="button">Step into the booth <span aria-hidden="true">↗</span></button>
+              <button class="button-secondary hero-secondary" id="homeTogetherButton" type="button"><span class="together-icon" aria-hidden="true">↗↙</span> Make a strip together</button>
+            </div>
+            <p class="hero-note"><span>NO ACCOUNT NEEDED</span><i></i> 2–6 FRAMES <i></i> MADE TO KEEP</p>
+          </div>
+
+          <div class="hero-art" aria-label="Illustrated Stillmate photo strip preview">
+            <span class="art-spark art-spark-one" aria-hidden="true">✳</span>
+            <span class="art-spark art-spark-two" aria-hidden="true">✳</span>
+            <div class="hero-strip-shadow"></div>
+            <figure class="hero-strip">
+              <figcaption class="hero-strip-label">STILLMATE · Nº 01</figcaption>
+              <div class="hero-photo hero-photo-one"><span class="hero-sun"></span><span class="hero-person hero-person-one"></span><span class="hero-person hero-person-two"></span></div>
+              <div class="hero-photo hero-photo-two"><span class="hero-sun"></span><span class="hero-person hero-person-one"></span><span class="hero-person hero-person-two"></span></div>
+              <div class="hero-photo hero-photo-three"><span class="hero-sun"></span><span class="hero-person hero-person-one"></span><span class="hero-person hero-person-two"></span></div>
+              <figcaption class="hero-strip-footer">GOOD COMPANY. GREAT PICTURES.</figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <section class="mode-section" aria-labelledby="modeTitle">
+          <div class="section-heading">
+            <p class="eyebrow">Pick your kind of memory</p>
+            <h2 id="modeTitle">One booth. <em>Two ways to remember.</em></h2>
+          </div>
+          <div class="mode-cards">
+            <article class="mode-card mode-card-classic">
+              <div class="mode-card-art classic-card-art" aria-hidden="true">
+                <span class="mini-flash">✳</span>
+                <div class="mini-strip"><i></i><i></i><i></i></div>
+              </div>
+              <div class="mode-card-content">
+                <p class="eyebrow">JUST YOU, JUST NOW</p>
+                <h3>Classic Booth</h3>
+                <p>Set the scene, find your light, and make a strip that feels like you.</p>
+                <button class="mode-card-link" id="classicCardButton" type="button">Start a solo strip <span aria-hidden="true">↗</span></button>
+              </div>
+              <span class="mode-card-index" aria-hidden="true">01</span>
+            </article>
+            <article class="mode-card mode-card-together">
+              <div class="mode-card-art together-card-art" aria-hidden="true">
+                <span class="together-orbit orbit-one"></span>
+                <span class="together-orbit orbit-two"></span>
+                <span class="together-connection">✳</span>
+              </div>
+              <div class="mode-card-content">
+                <p class="eyebrow">GOOD COMPANY, FROM ANYWHERE</p>
+                <h3>Together, Apart</h3>
+                <p>Two cameras, two places, one keepsake. Invite someone into the frame.</p>
+                <button class="mode-card-link" id="togetherCardButton" type="button">Make it together <span aria-hidden="true">↗</span></button>
+              </div>
+              <span class="mode-card-index" aria-hidden="true">02</span>
+            </article>
+          </div>
+        </section>
+
+        <section class="how-section" id="howItWorks" aria-labelledby="howTitle">
+          <div class="how-heading">
+            <p class="eyebrow">Easy as one, two, three</p>
+            <h2 id="howTitle">A good moment<br /><em>doesn’t need a retake.</em></h2>
+            <p>Just show up as you are. Stillmate takes care of the little details.</p>
+          </div>
+          <ol class="how-steps">
+            <li><span>01</span><div><h3>Choose your booth</h3><p>Go solo or invite someone to make a strip from afar.</p></div></li>
+            <li><span>02</span><div><h3>Find your frame</h3><p>Pick a look, take your time, and capture up to six moments.</p></div></li>
+            <li><span>03</span><div><h3>Keep it close</h3><p>Your finished strip is ready to download, share, or print.</p></div></li>
+          </ol>
+        </section>
+
+        <footer class="home-footer">
+          <a class="brand" href="#home" aria-label="Stillmate home"><span class="brand-mark" aria-hidden="true"><span></span><span></span></span><span>Stillmate</span></a>
+          <p>MEMORIES, MADE STILL.</p>
+          <span>Made for the moments in between.</span>
+        </footer>
+      </section>
+
+      <div class="workspace-view" id="workspaceView" hidden>
+      <section class="booth" id="booth" aria-label="Photo strip capture booth">
         <aside class="camera-controls left-controls">
           <div class="control-heading">
             <span class="eyebrow">Choose a mood</span>
@@ -89,7 +188,7 @@
               <input id="showTimestamp" type="checkbox" checked />
               <span>Include session time</span>
             </label>
-            <p class="timezone-note">Printed time uses UTC.</p>
+            <p class="timezone-note">Time shown in your local timezone.</p>
           </section>
         </aside>
 
@@ -101,7 +200,7 @@
 
           <div class="photo-strip" id="photoStrip" aria-live="polite">
             <div class="strip-header">
-              <time id="stripDate" aria-label="Session timestamp in UTC"></time>
+              <time id="stripDate" aria-label="Session timestamp in your local timezone"></time>
             </div>
             <div class="frames" id="frames"></div>
             <div class="strip-footer">
@@ -156,6 +255,7 @@
       <footer class="bottombar">
         <span id="frameStatus">FRAME 1 OF 4</span>
       </footer>
+      </div>
     </main>
 
     <dialog class="photo-editor" id="photoEditorDialog" aria-labelledby="editorTitle" aria-describedby="editorDescription">
@@ -177,6 +277,43 @@
       <div class="editor-actions">
         <button class="text-button button-secondary" id="editorCancelButton" type="button">Cancel</button>
         <button class="confirm-button button-primary" id="editorApplyButton" type="button">Apply filter</button>
+      </div>
+    </dialog>
+
+    <dialog class="print-dialog" id="printDialog" aria-labelledby="printTitle" aria-describedby="printStatus">
+      <div class="print-dialog-inner">
+        <header class="print-dialog-heading">
+          <div>
+            <p class="eyebrow">A little keepsake, coming up</p>
+            <h2 id="printTitle">Your strip is on its way.</h2>
+          </div>
+          <button class="icon-button" id="printCloseButton" type="button" aria-label="Close printing preview">×</button>
+        </header>
+        <div class="printer-stage" id="printerStage">
+          <div class="printer-machine" aria-hidden="true">
+            <div class="printer-topline"><span>STILLMATE</span><i></i></div>
+            <div class="printer-slot"><span></span></div>
+          </div>
+          <div class="paper-viewport" id="paperViewport">
+            <div class="paper-feed" id="paperFeed">
+              <div class="paper-track" id="paperTrack">
+                <img class="printing-strip" id="printingStrip" alt="" />
+              </div>
+            </div>
+          </div>
+          <div class="printer-table" aria-hidden="true"></div>
+          <div class="finished-strip-wrap" id="finishedStripWrap" hidden>
+            <img id="finishedStrip" class="finished-strip" alt="Your finished Stillmate photo strip" />
+            <span class="finished-spark" aria-hidden="true">✳</span>
+          </div>
+        </div>
+        <p class="print-status" id="printStatus" role="status" aria-live="polite">Waking up the little photo printer…</p>
+        <div class="print-actions">
+          <button class="button-primary" id="downloadStripButton" type="button">Download strip <span aria-hidden="true">↓</span></button>
+          <button class="button-secondary" id="shareStripButton" type="button">Share</button>
+          <button class="button-secondary" id="printStripButton" type="button">Print</button>
+        </div>
+        <button class="print-again-button" id="printAgainButton" type="button">Back to the booth</button>
       </div>
     </dialog>
 
