@@ -9,12 +9,14 @@ import {
   getCanvasFilter,
   getCoverCrop,
   getImageFilterForSource,
+  getParticipantImageFilter,
   getParticipantPhotoFilter,
   getStableOperationId,
   isSessionSnapshotCurrent,
   isUploadContextCurrent,
   applyLocalPhotoConfirmation,
   canStartCountdown,
+  encodeJpegCanvas,
   isUsableVideoFrame,
   normalizeFrameCount,
   waitForUsableVideoFrame,
@@ -135,6 +137,8 @@ let editingFilter = "natural";
 let editingParticipant = null;
 let editingSourceIsUnfiltered = true;
 let editorSaving = false;
+let editingSourceUrl = null;
+let editorPreviewGeneration = 0;
 const legacyFilterMessage =
   "This saved photograph already contains its capture filter. Its unfiltered original is unavailable, so its appearance is preserved and filter editing is disabled.";
 let exportingStrip = false;
@@ -570,11 +574,18 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
       const frame = photosByFrame[photo.frame_number - 1];
       if (!frame) continue;
       const property = photo.participant === "A" ? "participantAPhoto" : "participantBPhoto";
+      const sourceProperty = photo.participant === "A" ? "participantASourcePhoto" : "participantBSourcePhoto";
+      const processedProperty = photo.participant === "A"
+        ? "participantAPhotoProcessed"
+        : "participantBPhotoProcessed";
       const idProperty = photo.participant === "A" ? "participantAPhotoId" : "participantBPhotoId";
       const suffix = photo.participant === "A" ? "A" : "B";
       const previous = previousFrames[photo.frame_number - 1];
       const cachedUrl = previous?.[idProperty] === photo.id ? previous[property] : null;
-      frame[property] = photo.signed_url || cachedUrl;
+      const cachedSourceUrl = previous?.[idProperty] === photo.id ? previous[sourceProperty] : null;
+      frame[property] = photo.processed_signed_url || photo.signed_url || cachedUrl;
+      frame[sourceProperty] = photo.source_signed_url || cachedSourceUrl;
+      frame[processedProperty] = photo.processed_image === true;
       frame[idProperty] = photo.id;
       const sourceIsUnfiltered = photo.source_is_unfiltered === true;
       const uploadFilter = photo.upload_filter || photo.filter || "natural";
@@ -617,6 +628,8 @@ async function loadCollaborativeSession({ startCameraAfter = true } = {}) {
           reviewDataUrl: restored.reviewDataUrl,
           pendingA: restored.pendingA,
           pendingB: restored.pendingB,
+          pendingProcessedA: restored.pendingProcessedA,
+          pendingProcessedB: restored.pendingProcessedB,
           filterA: participant === "A"
             ? restored.pendingFilter || restored.filterA
             : currentFrame.filterA,
@@ -849,13 +862,6 @@ function makeCameraLoading() {
   return loading;
 }
 
-function getParticipantImageFilter(frame, side) {
-  return getImageFilterForSource(
-    frame[`filter${side}`] || "natural",
-    frame[`sourceIsUnfiltered${side}`] === true,
-  );
-}
-
 function appendFrameEditButton(frameEl, frameIndex, participantToEdit = null) {
   const button = document.createElement("button");
   button.type = "button";
@@ -988,9 +994,9 @@ function renderCollaborativeFrame(frameEl, frame) {
   } else if (frame.state === "review") {
     if (participant === "A") {
       left.appendChild(makeImage(
-        frame.pendingA || frame.reviewDataUrl,
+        frame.pendingProcessedA || frame.reviewDataUrl,
         "Participant A review",
-        frame.pendingFilter || frame.filterA,
+        "natural",
         "review-image",
       ));
       right.className += " placeholder-half";
@@ -1002,9 +1008,9 @@ function renderCollaborativeFrame(frameEl, frame) {
         left.innerHTML = "<span>Participant A<br>waiting</span>";
       }
       right.appendChild(makeImage(
-        frame.pendingB || frame.reviewDataUrl,
+        frame.pendingProcessedB || frame.reviewDataUrl,
         "Participant B review",
-        frame.pendingFilter || frame.filterB,
+        "natural",
         "review-image",
       ));
     }
@@ -1175,7 +1181,8 @@ function openPhotoEditor(index, participantToEdit = null) {
   if (mode === "classic") {
     if (frame.state !== "completed") return;
     editingParticipant = null;
-    editorImage.src = frame.dataUrl;
+    editingSourceUrl = frame.dataUrl;
+    editorImage.src = editingSourceUrl;
     editingFilter = frame.filter;
     editingSourceIsUnfiltered = true;
   } else {
@@ -1183,9 +1190,12 @@ function openPhotoEditor(index, participantToEdit = null) {
     const photo = participant === "A" ? frame.participantAPhoto : frame.participantBPhoto;
     if (!photo) return;
     editingParticipant = participant;
-    editorImage.src = photo;
+    editingSourceUrl = frame[`participant${participant}SourcePhoto`] ||
+      (frame[`participant${participant}PhotoProcessed`] ? null : photo);
+    editorImage.src = editingSourceUrl || photo;
     editingFilter = getParticipantPhotoFilter(frame, participant);
-    editingSourceIsUnfiltered = frame[`sourceIsUnfiltered${participant}`] === true;
+    editingSourceIsUnfiltered =
+      frame[`sourceIsUnfiltered${participant}`] === true && Boolean(editingSourceUrl);
   }
 
   editingFrameIndex = index;
@@ -1202,6 +1212,7 @@ function openPhotoEditor(index, participantToEdit = null) {
 }
 
 function updateEditorPreview() {
+  const generation = ++editorPreviewGeneration;
   const previewFilter = getImageFilterForSource(
     editingFilter,
     editingSourceIsUnfiltered,
@@ -1215,13 +1226,28 @@ function updateEditorPreview() {
     button.disabled = !canEditFilter;
   });
   editorApplyButton.disabled = !canEditFilter;
+  if (mode === "collab" && canEditFilter) {
+    editorImage.src = editingSourceUrl;
+    editorImage.style.filter = getCanvasFilter(editingFilter);
+    void renderFilteredJpeg(editingSourceUrl, editingFilter).then(processedImage => {
+      if (generation !== editorPreviewGeneration || editingFrameIndex < 0) return;
+      editorImage.src = processedImage;
+      editorImage.style.filter = "none";
+    }).catch(error => {
+      if (generation !== editorPreviewGeneration || editingFrameIndex < 0) return;
+      editorStatus.textContent = `Could not render filter preview: ${error.message}`;
+      editorStatus.classList.add("error");
+    });
+  }
 }
 
 function closePhotoEditor() {
   if (editorSaving) return;
+  editorPreviewGeneration += 1;
   if (photoEditorDialog.open) photoEditorDialog.close();
   editingFrameIndex = -1;
   editingParticipant = null;
+  editingSourceUrl = null;
   editorImage.removeAttribute("src");
 }
 
@@ -1249,13 +1275,18 @@ async function applyEditedFilter() {
   editorStatus.textContent = "Saving your filter…";
   editorStatus.classList.remove("error");
   try {
+    const processedImage = await renderFilteredJpeg(editingSourceUrl, editingFilter);
     const result = await invokePhotoApi({
       action: "update-photo-filter",
       sessionId: requestSessionId,
       token: participantToken,
       frameNumber: editingFrameIndex + 1,
       filter: editingFilter,
+      processedImageBase64: processedImage.slice(processedImage.indexOf(",") + 1),
     });
+    if (result.processed_image !== true) {
+      throw new Error("The photo service did not confirm the filtered image. Update the stillmate-photos function and retry.");
+    }
     if (sessionId !== requestSessionId || participant !== requestParticipant ||
         editingFrameIndex < 0 || frames[editingFrameIndex] !== frame) {
       return;
@@ -1263,6 +1294,10 @@ async function applyEditedFilter() {
     frame[`filter${requestParticipant}`] = result.filter;
     frame[`uploadFilter${requestParticipant}`] = result.upload_filter;
     frame[`sourceIsUnfiltered${requestParticipant}`] = result.source_is_unfiltered;
+    frame[`participant${requestParticipant}Photo`] = processedImage;
+    frame[`data${requestParticipant}`] = processedImage;
+    frame[`participant${requestParticipant}PhotoProcessed`] = result.processed_image === true;
+    frame[`participant${requestParticipant}SourcePhoto`] = editingSourceUrl;
     markLocalStateChange();
     render();
     editorSaving = false;
@@ -1353,7 +1388,11 @@ async function capturePhoto(frameIndex, frame) {
     await waitForUsableVideoFrame(videoEl, { timeoutMs: 4000, requireFreshFrame: true });
     if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
     const filter = frame.pendingFilter || frame.filter;
-    const capturedImage = captureParticipantSquare(canvasEl, videoEl, drawCoverVideo);
+    const capturedSource = captureParticipantSquare(canvasEl, videoEl, drawCoverVideo);
+    const capturedImage = mode === "collab"
+      ? await renderFilteredJpeg(capturedSource, filter)
+      : capturedSource;
+    if (activeIndex !== frameIndex || frames[frameIndex] !== frame || frame.state !== "countdown") return;
     if (mode === "classic") {
       frame.reviewDataUrl = capturedImage;
       frame.filter = filter;
@@ -1362,9 +1401,11 @@ async function capturePhoto(frameIndex, frame) {
     } else {
       frame.reviewDataUrl = capturedImage;
       if (participant === "A") {
-        frame.pendingA = capturedImage;
+        frame.pendingA = capturedSource;
+        frame.pendingProcessedA = capturedImage;
       } else {
-        frame.pendingB = capturedImage;
+        frame.pendingB = capturedSource;
+        frame.pendingProcessedB = capturedImage;
       }
       frame[`filter${participant}`] = filter;
       frame[`uploadFilter${participant}`] = filter;
@@ -1415,14 +1456,20 @@ confirmButton.addEventListener("click", async () => {
 });
 
 async function submitCollaborativePhoto(frame) {
-  const imageData = participant === "A" ? frame.pendingA : frame.pendingB;
-  if (!imageData) throw new Error("The captured photograph is missing.");
-
   const uploadSessionId = sessionId;
   const uploadParticipant = participant;
   const uploadToken = participantToken;
   const frameNumber = frame.index + 1;
   const filter = frame.pendingFilter || frame[`filter${uploadParticipant}`] || "natural";
+  const sourceImageData = uploadParticipant === "A" ? frame.pendingA : frame.pendingB;
+  const processedProperty = uploadParticipant === "A" ? "pendingProcessedA" : "pendingProcessedB";
+  if (!sourceImageData) throw new Error("The captured source photograph is missing.");
+  if (!frame[processedProperty]) {
+    frame[processedProperty] = await renderFilteredJpeg(sourceImageData, filter);
+    frame.reviewDataUrl = frame[processedProperty];
+    render();
+  }
+  const processedImageData = frame[processedProperty];
   const operationStorageKey = `stillmate-upload:${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
   const operationId = getStableOperationId(
     frame,
@@ -1441,15 +1488,19 @@ async function submitCollaborativePhoto(frame) {
   };
   const uploadKey = `${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
 
-  await uploadCoordinator.run(uploadKey, () => invokePhotoApi({
+  const uploadResult = await uploadCoordinator.run(uploadKey, () => invokePhotoApi({
     action: "submit-photo",
     sessionId: uploadSessionId,
     token: uploadToken,
     frameNumber,
     operationId,
     filter,
-    imageBase64: imageData.slice(imageData.indexOf(",") + 1)
+    imageBase64: sourceImageData.slice(sourceImageData.indexOf(",") + 1),
+    processedImageBase64: processedImageData.slice(processedImageData.indexOf(",") + 1),
   }));
+  if (uploadResult?.processed_image !== true) {
+    throw new Error("The photo service did not confirm the filtered image. Update the stillmate-photos function and retry.");
+  }
 
   const currentFrame = frames[frameNumber - 1];
   const currentOperationId = currentFrame?.pendingOperationId;
@@ -1469,9 +1520,10 @@ async function submitCollaborativePhoto(frame) {
     frames,
     uploadParticipant,
     frameNumber - 1,
-    imageData,
+    processedImageData,
     filter,
-    selectedFilter
+    selectedFilter,
+    sourceImageData,
   );
 
   participantAFrameIndex = frames.filter(item => item.participantAPhoto).length;
@@ -1514,6 +1566,8 @@ retakeButton.addEventListener("click", () => {
   frame.reviewDataUrl = null;
   frame.pendingA = null;
   frame.pendingB = null;
+  frame.pendingProcessedA = null;
+  frame.pendingProcessedB = null;
   frame.pendingFilter = null;
   frame.state = "active";
   markLocalStateChange();
@@ -2019,6 +2073,19 @@ function loadExportImage(src) {
   });
 }
 
+async function renderFilteredJpeg(src, filter) {
+  const image = await loadExportImage(src);
+  const canvas = document.createElement("canvas");
+  canvas.width = image.naturalWidth;
+  canvas.height = image.naturalHeight;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("The photograph processing canvas is unavailable.");
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = "high";
+  drawImageWithFilter(context, image, 0, 0, canvas.width, canvas.height, filter);
+  return encodeJpegCanvas(canvas);
+}
+
 copyInviteButton.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(inviteLink.value);
@@ -2050,6 +2117,12 @@ if (startsInWorkspace && mode === "collab" && sessionId && participantToken) {
     dataB: null,
     participantAPhoto: null,
     participantBPhoto: null,
+    participantASourcePhoto: null,
+    participantBSourcePhoto: null,
+    participantAPhotoProcessed: false,
+    participantBPhotoProcessed: false,
+    pendingProcessedA: null,
+    pendingProcessedB: null,
     filter: "natural",
     error: null
   }));

@@ -124,6 +124,32 @@ function isFilter(value: unknown): value is Filter {
   return value === "natural" || value === "warm" || value === "faded" || value === "mono";
 }
 
+function getProcessedPhotoPath(storagePath: string, filter: Filter): string {
+  if (!/\.jpg$/i.test(storagePath)) {
+    throw new Error("The stored photograph path is not a JPEG.");
+  }
+  return storagePath.replace(/\.jpg$/i, `.processed-${filter}.jpg`);
+}
+
+function getPhotoStoragePaths(storagePath: string): string[] {
+  return [
+    storagePath,
+    ...(["natural", "warm", "faded", "mono"] as const)
+      .map((filter) => getProcessedPhotoPath(storagePath, filter)),
+  ];
+}
+
+async function storeProcessedPhoto(storagePath: string, filter: Filter, bytes: Uint8Array): Promise<void> {
+  const { error } = await admin.storage
+    .from(bucket)
+    .upload(getProcessedPhotoPath(storagePath, filter), bytes, {
+      contentType: "image/jpeg",
+      cacheControl: "3600",
+      upsert: true,
+    });
+  if (error) throw new Error("Could not save the processed photograph.");
+}
+
 const supabaseUrl = Deno.env.get("SUPABASE_URL");
 const secretKeysValue = Deno.env.get("SUPABASE_SECRET_KEYS");
 let secretKey: string | undefined;
@@ -194,7 +220,7 @@ async function cleanupExpiredSessions() {
     if (photosError) throw new Error("Could not list expired session photographs.");
     for (const photo of photos || []) {
       const paths = photosBySession.get(photo.session_id) || [];
-      paths.push(photo.storage_path);
+      paths.push(...getPhotoStoragePaths(photo.storage_path));
       photosBySession.set(photo.session_id, paths);
     }
   }
@@ -255,26 +281,68 @@ async function listPhotos(
     .order("frame_number", { ascending: true });
   if (error) throw new Error("Could not retrieve submitted photographs.");
 
+  const directories = [...new Set((photos || []).map((photo) => photo.storage_path.slice(
+    0,
+    photo.storage_path.lastIndexOf("/"),
+  )))];
+  const listedFiles = await Promise.all(directories.map(async (directory) => {
+    const { data, error: listError } = await admin.storage
+      .from(bucket)
+      .list(directory, { limit: 100 });
+    if (listError) throw new Error("Could not inspect stored photograph renditions.");
+    return [directory, new Set((data || []).map((file) => file.name))] as const;
+  }));
+  const filesByDirectory = new Map(listedFiles);
+
   const signedPhotos = await Promise.all((photos || []).map(async (photo) => {
+    const displayFilter: Filter = isFilter(photo.display_filter)
+      ? photo.display_filter
+      : photo.filter;
+    const processedPath = getProcessedPhotoPath(photo.storage_path, displayFilter);
+    const directory = photo.storage_path.slice(0, photo.storage_path.lastIndexOf("/"));
+    const processedExists = filesByDirectory.get(directory)?.has(
+      processedPath.slice(processedPath.lastIndexOf("/") + 1),
+    ) === true;
+    const displayPath = processedExists ? processedPath : photo.storage_path;
     if (knownPhotoIds.has(photo.id) && !refreshPhotoUrls) {
       return {
         ...photo,
-        filter: photo.display_filter || photo.filter,
+        filter: displayFilter,
         upload_filter: photo.filter,
         signed_url: null,
+        processed_signed_url: null,
+        source_signed_url: null,
+        processed_image: processedExists,
       };
     }
     const { data, error: signedError } = await admin.storage
       .from(bucket)
-      .createSignedUrl(photo.storage_path, signedUrlLifetimeSeconds);
+      .createSignedUrl(displayPath, signedUrlLifetimeSeconds);
     if (signedError || !data?.signedUrl) {
       throw new Error("Could not authorize a stored photograph.");
     }
+    let sourceSignedUrl: string | null = null;
+    if (photo.source_is_unfiltered) {
+      if (!processedExists) {
+        sourceSignedUrl = data.signedUrl;
+      } else {
+        const { data: sourceData, error: sourceError } = await admin.storage
+          .from(bucket)
+          .createSignedUrl(photo.storage_path, signedUrlLifetimeSeconds);
+        if (sourceError || !sourceData?.signedUrl) {
+          throw new Error("Could not authorize the original photograph.");
+        }
+        sourceSignedUrl = sourceData.signedUrl;
+      }
+    }
     return {
       ...photo,
-      filter: photo.display_filter || photo.filter,
+      filter: displayFilter,
       upload_filter: photo.filter,
       signed_url: data.signedUrl,
+      processed_signed_url: data.signedUrl,
+      source_signed_url: sourceSignedUrl,
+      processed_image: processedExists,
     };
   }));
   return signedPhotos;
@@ -432,10 +500,14 @@ Deno.serve(async (request) => {
         throw new ApiError("Invalid frame number.", 400);
       }
       if (!isFilter(filter)) throw new ApiError("Invalid photograph filter.", 400);
+      if (typeof body.processedImageBase64 !== "string") {
+        throw new ApiError("The processed photograph is required.", 400);
+      }
+      const processedBytes = decodeImage(body.processedImageBase64);
 
       const { data: existingPhoto, error: readError } = await admin
         .from("stillmate_photos")
-        .select("id, filter, source_is_unfiltered")
+        .select("id, storage_path, filter, source_is_unfiltered")
         .eq("session_id", session.id)
         .eq("participant", participant)
         .eq("frame_number", frameNumber)
@@ -449,6 +521,8 @@ Deno.serve(async (request) => {
           409,
         );
       }
+
+      await storeProcessedPhoto(existingPhoto.storage_path, filter, processedBytes);
 
       const { data: photo, error: updateError } = await admin
         .from("stillmate_photos")
@@ -470,6 +544,7 @@ Deno.serve(async (request) => {
         filter: photo.display_filter || photo.filter,
         upload_filter: photo.filter,
         source_is_unfiltered: photo.source_is_unfiltered,
+        processed_image: true,
       });
     }
 
@@ -486,6 +561,10 @@ Deno.serve(async (request) => {
       if (!isFilter(filter)) throw new ApiError("Invalid photograph filter.", 400);
       if (typeof body.imageBase64 !== "string") throw new ApiError("Photograph data is required.", 400);
       const bytes = decodeImage(body.imageBase64);
+      if (typeof body.processedImageBase64 !== "string") {
+        throw new ApiError("The processed photograph is required.", 400);
+      }
+      const processedBytes = decodeImage(body.processedImageBase64);
       const contentHash = await hashBytes(bytes);
 
       const { data: participantPhotos, error: listError } = await admin
@@ -523,8 +602,16 @@ Deno.serve(async (request) => {
             existing.operation_id === operationId &&
             existing.content_hash === contentHash &&
             existing.filter === filter) {
+          await storeProcessedPhoto(existing.storage_path, filter, processedBytes);
           const status = await updateSessionProgress(session, participant);
-          return response({ submitted: true, duplicate: true, frameNumber, participant, status });
+          return response({
+            submitted: true,
+            duplicate: true,
+            processed_image: true,
+            frameNumber,
+            participant,
+            status,
+          });
         }
         throw new ApiError("Photographs must be submitted once and in frame order.", 409);
       }
@@ -542,10 +629,12 @@ Deno.serve(async (request) => {
           throw new ApiError("This upload operation was already used for different photograph data.", 409);
         }
         if (existing.status === "submitted") {
+          await storeProcessedPhoto(existing.storage_path, filter, processedBytes);
           const status = await updateSessionProgress(session, participant);
           return response({
             submitted: true,
             duplicate: true,
+            processed_image: true,
             frameNumber,
             participant,
             status,
@@ -606,14 +695,14 @@ Deno.serve(async (request) => {
       }
 
       await readSessionState(session.id);
-      const { error: uploadError } = await admin.storage
+      const { error: sourceUploadError } = await admin.storage
         .from(bucket)
         .upload(storagePath, bytes, {
           contentType: "image/jpeg",
           cacheControl: "3600",
           upsert: true,
         });
-      if (uploadError) {
+      if (sourceUploadError) {
         const { error: releaseError } = await admin.from("stillmate_photos")
           .update({ upload_lease_until: new Date().toISOString() })
           .eq("id", photoId)
@@ -621,6 +710,21 @@ Deno.serve(async (request) => {
           .eq("status", "uploading");
         if (releaseError) throw new Error("Photo upload failed; retry will be available after the current upload lease expires.");
         throw new Error("Photo upload failed. Retry confirmation to resume.");
+      }
+
+      try {
+        await storeProcessedPhoto(storagePath, filter, processedBytes);
+      } catch (error) {
+        const { error: releaseError } = await admin.from("stillmate_photos")
+          .update({ upload_lease_until: new Date().toISOString() })
+          .eq("id", photoId)
+          .eq("operation_id", operationId)
+          .eq("status", "uploading");
+        if (releaseError) {
+          throw new Error("Processed photo upload failed; retry will be available after the current upload lease expires.");
+        }
+        const detail = error instanceof Error ? ` ${error.message}` : "";
+        throw new Error(`Processed photo upload failed.${detail} Retry confirmation to resume.`);
       }
 
       const { data: finalization, error: finalizationError } = await admin.rpc(
@@ -638,7 +742,9 @@ Deno.serve(async (request) => {
         throw new Error("The photo uploaded but could not be finalized. Retry the original confirmation.");
       }
       if (finalization === "expired") {
-        const { error: removeError } = await admin.storage.from(bucket).remove([storagePath]);
+        const { error: removeError } = await admin.storage
+          .from(bucket)
+          .remove(getPhotoStoragePaths(storagePath));
         if (removeError) {
           throw new Error("The session expired during upload and its unsubmitted image could not be removed; scheduled cleanup will retry.");
         }
@@ -650,7 +756,13 @@ Deno.serve(async (request) => {
 
       const nextStatus = await updateSessionProgress(session, participant);
 
-      return response({ submitted: true, frameNumber, participant, status: nextStatus });
+      return response({
+        submitted: true,
+        processed_image: true,
+        frameNumber,
+        participant,
+        status: nextStatus,
+      });
     }
 
     return fail("Unsupported action.", 400);

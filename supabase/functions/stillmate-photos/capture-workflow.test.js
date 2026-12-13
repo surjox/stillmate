@@ -14,6 +14,7 @@ import {
   getCanvasFilter,
   getCoverCrop,
   getImageFilterForSource,
+  getParticipantImageFilter,
   getParticipantPhotoFilter,
   getStableOperationId,
   isUploadContextCurrent,
@@ -141,16 +142,27 @@ test("A and B advance to the next frame after every confirmed upload", () => {
 
 test("new participant captures retain the unfiltered source and selected filter metadata", () => {
   const rawPhoto = "data:image/jpeg;base64,unfiltered";
+  const processedPhoto = "data:image/jpeg;base64,processed";
   const frame = {
     state: "review",
     participantAPhoto: null,
     participantBPhoto: null,
   };
 
-  applyLocalPhotoConfirmation([frame], "A", 0, rawPhoto, "warm", "natural");
+  applyLocalPhotoConfirmation(
+    [frame],
+    "A",
+    0,
+    processedPhoto,
+    "warm",
+    "natural",
+    rawPhoto,
+  );
 
-  assert.equal(frame.participantAPhoto, rawPhoto);
-  assert.equal(frame.dataA, rawPhoto);
+  assert.equal(frame.participantAPhoto, processedPhoto);
+  assert.equal(frame.dataA, processedPhoto);
+  assert.equal(frame.participantASourcePhoto, rawPhoto);
+  assert.equal(frame.participantAPhotoProcessed, true);
   assert.equal(frame.filterA, "warm");
   assert.equal(frame.uploadFilterA, "warm");
   assert.equal(frame.sourceIsUnfilteredA, true);
@@ -310,12 +322,19 @@ test("participant filter state and export filters stay independent", () => {
     filterB: "mono",
     uploadFilterA: "warm",
     uploadFilterB: "mono",
+    sourceIsUnfilteredA: true,
+    sourceIsUnfilteredB: true,
+    participantAPhotoProcessed: true,
+    participantBPhotoProcessed: false,
   };
   assert.equal(getParticipantPhotoFilter(frame, "A"), "warm");
   assert.equal(getParticipantPhotoFilter(frame, "B"), "mono");
+  assert.equal(getParticipantImageFilter(frame, "A"), "natural");
+  assert.equal(getParticipantImageFilter(frame, "B"), "mono");
   assert.equal(getImageFilterForSource("warm", true), "warm");
   assert.equal(getImageFilterForSource("warm", false), "natural");
   assert.equal(getImageFilterForSource("mono", false), "natural");
+  assert.throws(() => getParticipantImageFilter(frame, "C"), /participant/i);
 });
 
 test("all four selected filters are applied by the shared canvas export path", () => {

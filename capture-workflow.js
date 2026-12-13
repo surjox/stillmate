@@ -37,6 +37,10 @@ export function createFrameModels(frameCount) {
     dataB: null,
     participantAPhoto: null,
     participantBPhoto: null,
+    participantASourcePhoto: null,
+    participantBSourcePhoto: null,
+    participantAPhotoProcessed: false,
+    participantBPhotoProcessed: false,
     filter: "natural",
     filterA: "natural",
     filterB: "natural",
@@ -45,6 +49,8 @@ export function createFrameModels(frameCount) {
     sourceIsUnfilteredA: false,
     sourceIsUnfilteredB: false,
     pendingFilter: null,
+    pendingProcessedA: null,
+    pendingProcessedB: null,
     pendingOperationId: null,
     operationStorageUnavailable: false,
     uploadAttempted: false,
@@ -194,6 +200,15 @@ export function getImageFilterForSource(filter, sourceIsUnfiltered) {
   return filter;
 }
 
+export function getParticipantImageFilter(frame, side) {
+  if (side !== "A" && side !== "B") throw new Error("Unknown participant.");
+  if (frame[`participant${side}PhotoProcessed`] === true) return "natural";
+  return getImageFilterForSource(
+    frame[`filter${side}`] || "natural",
+    frame[`sourceIsUnfiltered${side}`] === true,
+  );
+}
+
 const filterRecipes = {
   natural: { css: "none", operations: [] },
   warm: {
@@ -339,7 +354,8 @@ export function applyLocalPhotoConfirmation(
   frameIndex,
   imageData,
   filter,
-  nextFilter
+  nextFilter,
+  sourceImageData = imageData
 ) {
   if (participant !== "A" && participant !== "B") {
     throw new Error("The participant is invalid.");
@@ -347,6 +363,8 @@ export function applyLocalPhotoConfirmation(
   const frame = frames[frameIndex];
   if (!frame) throw new Error("The confirmed frame is no longer available.");
   const photoProperty = participant === "A" ? "participantAPhoto" : "participantBPhoto";
+  const sourceProperty = participant === "A" ? "participantASourcePhoto" : "participantBSourcePhoto";
+  const processedProperty = participant === "A" ? "participantAPhotoProcessed" : "participantBPhotoProcessed";
   const dataProperty = participant === "A" ? "dataA" : "dataB";
   if (frame[photoProperty] && frame[photoProperty] !== imageData) {
     throw new Error("A different photograph is already confirmed in this frame.");
@@ -354,6 +372,8 @@ export function applyLocalPhotoConfirmation(
 
   frame[photoProperty] = imageData;
   frame[dataProperty] = imageData;
+  frame[sourceProperty] = sourceImageData;
+  frame[processedProperty] = true;
   frame[participant === "A" ? "filterA" : "filterB"] = filter;
   frame[participant === "A" ? "uploadFilterA" : "uploadFilterB"] = filter;
   frame[participant === "A" ? "sourceIsUnfilteredA" : "sourceIsUnfilteredB"] = true;
@@ -361,6 +381,8 @@ export function applyLocalPhotoConfirmation(
   frame.reviewDataUrl = null;
   frame.pendingA = null;
   frame.pendingB = null;
+  frame.pendingProcessedA = null;
+  frame.pendingProcessedB = null;
   frame.pendingFilter = null;
   frame.pendingOperationId = null;
   frame.operationStorageUnavailable = false;
