@@ -294,13 +294,31 @@ async function listPhotos(
   knownPhotoIds: Set<string>,
   refreshPhotoUrls: boolean,
 ) {
-  const { data: photos, error } = await admin
+  let photos: Array<any> | null = null;
+  let queryError: unknown = null;
+  const latestQuery = await admin
     .from("stillmate_photos")
     .select("id, participant, frame_number, storage_path, filter, display_filter, source_is_unfiltered, mime_type, byte_size, submitted_at")
     .eq("session_id", sessionId)
     .eq("status", "submitted")
     .order("frame_number", { ascending: true });
-  if (error) throw new Error("Could not retrieve submitted photographs.");
+  photos = latestQuery.data;
+  queryError = latestQuery.error;
+
+  if (queryError) {
+    const legacyQuery = await admin
+      .from("stillmate_photos")
+      .select("id, participant, frame_number, storage_path, filter, mime_type, byte_size, submitted_at")
+      .eq("session_id", sessionId)
+      .eq("status", "submitted")
+      .order("frame_number", { ascending: true });
+    if (legacyQuery.error) throw new Error("Could not retrieve submitted photographs.");
+    photos = (legacyQuery.data || []).map((photo) => ({
+      ...photo,
+      display_filter: null,
+      source_is_unfiltered: false,
+    }));
+  }
 
   const directories = [...new Set((photos || []).map((photo) => photo.storage_path.slice(
     0,
@@ -310,7 +328,7 @@ async function listPhotos(
     const { data, error: listError } = await admin.storage
       .from(bucket)
       .list(directory, { limit: 100 });
-    if (listError) throw new Error("Could not inspect stored photograph renditions.");
+    if (listError) return [directory, new Set<string>()] as const;
     return [directory, new Set((data || []).map((file) => file.name))] as const;
   }));
   const filesByDirectory = new Map(listedFiles);
@@ -589,7 +607,7 @@ Deno.serve(async (request) => {
       });
     }
 
-    if (action === "submit-filtered-photo") {
+    if (action === "submit-photo" || action === "submit-filtered-photo") {
       const frameNumber = Number(body.frameNumber);
       const operationId = String(body.operationId || "");
       const filter = body.filter;
@@ -600,22 +618,33 @@ Deno.serve(async (request) => {
         throw new ApiError("Invalid upload operation identifier.", 400);
       }
       if (!isFilter(filter)) throw new ApiError("Invalid photograph filter.", 400);
-      if (body.processingContract !== filteredPhotoContract) {
+      if (action === "submit-filtered-photo" && body.processingContract !== filteredPhotoContract) {
         throw new ApiError("The filtered-photo upload contract is unsupported. Reload Stillmate and retry.", 409);
       }
       if (typeof body.imageBase64 !== "string") throw new ApiError("Photograph data is required.", 400);
       const bytes = decodeImage(body.imageBase64);
-      if (typeof body.processedImageBase64 !== "string") {
-        throw new ApiError("The processed photograph is required.", 400);
-      }
-      const processedBytes = decodeImage(body.processedImageBase64);
       const contentHash = await hashBytes(bytes);
-      if (typeof body.sourceImageSha256 !== "string" ||
+      if (action === "submit-filtered-photo" && typeof body.sourceImageSha256 !== "string") {
+        throw new ApiError("The original photograph hash is required.", 400);
+      }
+      if (typeof body.sourceImageSha256 === "string" &&
           !equalHash(body.sourceImageSha256, contentHash)) {
         throw new ApiError("The original photograph hash did not match its image data.", 400);
       }
+
+      let processedBytes: Uint8Array;
+      if (typeof body.processedImageBase64 === "string") {
+        processedBytes = decodeImage(body.processedImageBase64);
+      } else if (filter === "natural") {
+        processedBytes = bytes;
+      } else {
+        throw new ApiError("The processed photograph is required.", 400);
+      }
       const processedHash = await hashBytes(processedBytes);
-      if (typeof body.processedImageSha256 !== "string" ||
+      if (action === "submit-filtered-photo" && typeof body.processedImageSha256 !== "string") {
+        throw new ApiError("The processed photograph hash is required.", 400);
+      }
+      if (typeof body.processedImageSha256 === "string" &&
           !equalHash(body.processedImageSha256, processedHash)) {
         throw new ApiError("The processed photograph hash did not match its image data.", 400);
       }

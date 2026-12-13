@@ -444,7 +444,7 @@ async function invokePhotoApi(body, { timeout = 20_000 } = {}) {
   }
   const { data, error } = await supabase.functions.invoke("stillmate-photos", {
     body,
-    timeout: body.action === "submit-filtered-photo" ? 90_000 : timeout,
+    timeout: body.action === "submit-photo" || body.action === "submit-filtered-photo" ? 90_000 : timeout,
   });
   if (error) {
     let responseBody = null;
@@ -1516,7 +1516,7 @@ async function submitCollaborativePhoto(frame) {
   const uploadKey = `${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
 
   const uploadResult = await uploadCoordinator.run(uploadKey, () => invokePhotoApi({
-    action: "submit-filtered-photo",
+    action: "submit-photo",
     sessionId: uploadSessionId,
     token: uploadToken,
     frameNumber,
