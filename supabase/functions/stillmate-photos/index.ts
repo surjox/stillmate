@@ -5,6 +5,10 @@ import {
   getSessionProgressTarget,
   isParticipantAComplete,
 } from "./session-state.js";
+import {
+  createFilteredPhotoReceipt,
+  filteredPhotoContract,
+} from "./photo-processing-contract.js";
 
 const bucket = "stillmate-photos";
 const maxImageBytes = 8 * 1024 * 1024;
@@ -139,15 +143,32 @@ function getPhotoStoragePaths(storagePath: string): string[] {
   ];
 }
 
-async function storeProcessedPhoto(storagePath: string, filter: Filter, bytes: Uint8Array): Promise<void> {
-  const { error } = await admin.storage
+async function verifyStoredPhoto(storagePath: string, expectedHash: string): Promise<string> {
+  const { data, error } = await admin.storage.from(bucket).download(storagePath);
+  if (error || !data) throw new Error("Could not verify the stored photograph.");
+  const storedHash = await hashBytes(new Uint8Array(await data.arrayBuffer()));
+  if (!equalHash(storedHash, expectedHash)) {
+    throw new Error("The stored photograph did not match the uploaded image.");
+  }
+  return storedHash;
+}
+
+async function storeProcessedPhoto(
+  storagePath: string,
+  filter: Filter,
+  bytes: Uint8Array,
+): Promise<string> {
+  const expectedHash = await hashBytes(bytes);
+  const processedPath = getProcessedPhotoPath(storagePath, filter);
+  const { error: uploadError } = await admin.storage
     .from(bucket)
-    .upload(getProcessedPhotoPath(storagePath, filter), bytes, {
+    .upload(processedPath, bytes, {
       contentType: "image/jpeg",
       cacheControl: "3600",
       upsert: true,
     });
-  if (error) throw new Error("Could not save the processed photograph.");
+  if (uploadError) throw new Error("Could not save the processed photograph.");
+  return verifyStoredPhoto(processedPath, expectedHash);
 }
 
 const supabaseUrl = Deno.env.get("SUPABASE_URL");
@@ -500,14 +521,22 @@ Deno.serve(async (request) => {
         throw new ApiError("Invalid frame number.", 400);
       }
       if (!isFilter(filter)) throw new ApiError("Invalid photograph filter.", 400);
+      if (body.processingContract !== filteredPhotoContract) {
+        throw new ApiError("The filtered-photo upload contract is unsupported. Reload Stillmate and retry.", 409);
+      }
       if (typeof body.processedImageBase64 !== "string") {
         throw new ApiError("The processed photograph is required.", 400);
       }
       const processedBytes = decodeImage(body.processedImageBase64);
+      const processedHash = await hashBytes(processedBytes);
+      if (typeof body.processedImageSha256 !== "string" ||
+          !equalHash(body.processedImageSha256, processedHash)) {
+        throw new ApiError("The processed photograph hash did not match its image data.", 400);
+      }
 
       const { data: existingPhoto, error: readError } = await admin
         .from("stillmate_photos")
-        .select("id, storage_path, filter, source_is_unfiltered")
+        .select("id, storage_path, filter, content_hash, source_is_unfiltered")
         .eq("session_id", session.id)
         .eq("participant", participant)
         .eq("frame_number", frameNumber)
@@ -522,7 +551,15 @@ Deno.serve(async (request) => {
         );
       }
 
-      await storeProcessedPhoto(existingPhoto.storage_path, filter, processedBytes);
+      const sourceHash = await verifyStoredPhoto(
+        existingPhoto.storage_path,
+        existingPhoto.content_hash,
+      );
+      const storedProcessedHash = await storeProcessedPhoto(
+        existingPhoto.storage_path,
+        filter,
+        processedBytes,
+      );
 
       const { data: photo, error: updateError } = await admin
         .from("stillmate_photos")
@@ -542,13 +579,17 @@ Deno.serve(async (request) => {
         frameNumber,
         participant,
         filter: photo.display_filter || photo.filter,
+        ...createFilteredPhotoReceipt(
+          photo.display_filter || photo.filter,
+          sourceHash,
+          storedProcessedHash,
+        ),
         upload_filter: photo.filter,
         source_is_unfiltered: photo.source_is_unfiltered,
-        processed_image: true,
       });
     }
 
-    if (action === "submit-photo") {
+    if (action === "submit-filtered-photo") {
       const frameNumber = Number(body.frameNumber);
       const operationId = String(body.operationId || "");
       const filter = body.filter;
@@ -559,6 +600,9 @@ Deno.serve(async (request) => {
         throw new ApiError("Invalid upload operation identifier.", 400);
       }
       if (!isFilter(filter)) throw new ApiError("Invalid photograph filter.", 400);
+      if (body.processingContract !== filteredPhotoContract) {
+        throw new ApiError("The filtered-photo upload contract is unsupported. Reload Stillmate and retry.", 409);
+      }
       if (typeof body.imageBase64 !== "string") throw new ApiError("Photograph data is required.", 400);
       const bytes = decodeImage(body.imageBase64);
       if (typeof body.processedImageBase64 !== "string") {
@@ -566,6 +610,15 @@ Deno.serve(async (request) => {
       }
       const processedBytes = decodeImage(body.processedImageBase64);
       const contentHash = await hashBytes(bytes);
+      if (typeof body.sourceImageSha256 !== "string" ||
+          !equalHash(body.sourceImageSha256, contentHash)) {
+        throw new ApiError("The original photograph hash did not match its image data.", 400);
+      }
+      const processedHash = await hashBytes(processedBytes);
+      if (typeof body.processedImageSha256 !== "string" ||
+          !equalHash(body.processedImageSha256, processedHash)) {
+        throw new ApiError("The processed photograph hash did not match its image data.", 400);
+      }
 
       const { data: participantPhotos, error: listError } = await admin
         .from("stillmate_photos")
@@ -602,12 +655,17 @@ Deno.serve(async (request) => {
             existing.operation_id === operationId &&
             existing.content_hash === contentHash &&
             existing.filter === filter) {
-          await storeProcessedPhoto(existing.storage_path, filter, processedBytes);
+          await verifyStoredPhoto(existing.storage_path, contentHash);
+          const storedProcessedHash = await storeProcessedPhoto(
+            existing.storage_path,
+            filter,
+            processedBytes,
+          );
           const status = await updateSessionProgress(session, participant);
           return response({
             submitted: true,
             duplicate: true,
-            processed_image: true,
+            ...createFilteredPhotoReceipt(filter, contentHash, storedProcessedHash),
             frameNumber,
             participant,
             status,
@@ -629,12 +687,17 @@ Deno.serve(async (request) => {
           throw new ApiError("This upload operation was already used for different photograph data.", 409);
         }
         if (existing.status === "submitted") {
-          await storeProcessedPhoto(existing.storage_path, filter, processedBytes);
+          await verifyStoredPhoto(existing.storage_path, contentHash);
+          const storedProcessedHash = await storeProcessedPhoto(
+            existing.storage_path,
+            filter,
+            processedBytes,
+          );
           const status = await updateSessionProgress(session, participant);
           return response({
             submitted: true,
             duplicate: true,
-            processed_image: true,
+            ...createFilteredPhotoReceipt(filter, contentHash, storedProcessedHash),
             frameNumber,
             participant,
             status,
@@ -695,6 +758,22 @@ Deno.serve(async (request) => {
       }
 
       await readSessionState(session.id);
+      let storedProcessedHash: string;
+      try {
+        storedProcessedHash = await storeProcessedPhoto(storagePath, filter, processedBytes);
+      } catch (error) {
+        const { error: releaseError } = await admin.from("stillmate_photos")
+          .update({ upload_lease_until: new Date().toISOString() })
+          .eq("id", photoId)
+          .eq("operation_id", operationId)
+          .eq("status", "uploading");
+        if (releaseError) {
+          throw new Error("Processed photo verification failed; retry will be available after the current upload lease expires.");
+        }
+        const detail = error instanceof Error ? ` ${error.message}` : "";
+        throw new Error(`Processed photo verification failed.${detail} Retry confirmation to resume.`);
+      }
+
       const { error: sourceUploadError } = await admin.storage
         .from(bucket)
         .upload(storagePath, bytes, {
@@ -711,9 +790,8 @@ Deno.serve(async (request) => {
         if (releaseError) throw new Error("Photo upload failed; retry will be available after the current upload lease expires.");
         throw new Error("Photo upload failed. Retry confirmation to resume.");
       }
-
       try {
-        await storeProcessedPhoto(storagePath, filter, processedBytes);
+        await verifyStoredPhoto(storagePath, contentHash);
       } catch (error) {
         const { error: releaseError } = await admin.from("stillmate_photos")
           .update({ upload_lease_until: new Date().toISOString() })
@@ -721,10 +799,10 @@ Deno.serve(async (request) => {
           .eq("operation_id", operationId)
           .eq("status", "uploading");
         if (releaseError) {
-          throw new Error("Processed photo upload failed; retry will be available after the current upload lease expires.");
+          throw new Error("Original photo verification failed; retry will be available after the current upload lease expires.");
         }
         const detail = error instanceof Error ? ` ${error.message}` : "";
-        throw new Error(`Processed photo upload failed.${detail} Retry confirmation to resume.`);
+        throw new Error(`Original photo verification failed.${detail} Retry confirmation to resume.`);
       }
 
       const { data: finalization, error: finalizationError } = await admin.rpc(
@@ -758,7 +836,7 @@ Deno.serve(async (request) => {
 
       return response({
         submitted: true,
-        processed_image: true,
+        ...createFilteredPhotoReceipt(filter, contentHash, storedProcessedHash),
         frameNumber,
         participant,
         status: nextStatus,

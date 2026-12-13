@@ -24,6 +24,11 @@ import {
   supportedFrameCounts,
   waitForUsableVideoFrame,
 } from "../../../capture-workflow.js";
+import {
+  createFilteredPhotoReceipt,
+  filteredPhotoContract,
+  isFilteredPhotoReceipt,
+} from "./photo-processing-contract.js";
 
 function makeStorage() {
   const values = new Map();
@@ -61,6 +66,48 @@ function makeJpegCanvas() {
     toDataURL: () => "data:image/jpeg;base64,/9j/2Q==",
   };
 }
+
+test("filtered-photo receipt requires the exact contract, filter, and uploaded image hashes", () => {
+  const sourceImageSha256 = "a".repeat(64);
+  const processedImageSha256 = "b".repeat(64);
+  for (const filter of ["natural", "warm", "faded", "mono"]) {
+    const receipt = createFilteredPhotoReceipt(
+      filter,
+      sourceImageSha256,
+      processedImageSha256,
+    );
+    assert.equal(receipt.processing_contract, filteredPhotoContract);
+    assert.equal(isFilteredPhotoReceipt(receipt, {
+      filter,
+      sourceImageSha256,
+      processedImageSha256,
+    }), true);
+  }
+  const receipt = createFilteredPhotoReceipt("warm", sourceImageSha256, processedImageSha256);
+
+  assert.equal(receipt.processing_contract, filteredPhotoContract);
+  assert.equal(isFilteredPhotoReceipt(receipt, {
+    filter: "warm",
+    sourceImageSha256,
+    processedImageSha256,
+  }), true);
+  assert.equal(isFilteredPhotoReceipt({ submitted: true }, {
+    filter: "warm",
+    sourceImageSha256,
+    processedImageSha256,
+  }), false);
+  assert.equal(isFilteredPhotoReceipt({ ...receipt, processed_filter: "mono" }, {
+    filter: "warm",
+    sourceImageSha256,
+    processedImageSha256,
+  }), false);
+  assert.equal(isFilteredPhotoReceipt({ ...receipt, processed_image_sha256: "c".repeat(64) }, {
+    filter: "warm",
+    sourceImageSha256,
+    processedImageSha256,
+  }), false);
+  assert.throws(() => createFilteredPhotoReceipt("sepia", sourceImageSha256, processedImageSha256));
+});
 
 test("frame selection supports every configured session size", () => {
   for (const frameCount of supportedFrameCounts) {

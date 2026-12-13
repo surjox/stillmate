@@ -21,6 +21,10 @@ import {
   normalizeFrameCount,
   waitForUsableVideoFrame,
 } from "./capture-workflow.js";
+import {
+  filteredPhotoContract,
+  isFilteredPhotoReceipt,
+} from "./supabase/functions/stillmate-photos/photo-processing-contract.js";
 
 const supabaseUrl = import.meta.env.VITE_SUPABASE_URL;
 const supabasePublicKey = import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
@@ -440,7 +444,7 @@ async function invokePhotoApi(body, { timeout = 20_000 } = {}) {
   }
   const { data, error } = await supabase.functions.invoke("stillmate-photos", {
     body,
-    timeout: body.action === "submit-photo" ? 90_000 : timeout,
+    timeout: body.action === "submit-filtered-photo" ? 90_000 : timeout,
   });
   if (error) {
     let responseBody = null;
@@ -463,6 +467,16 @@ async function invokePhotoApi(body, { timeout = 20_000 } = {}) {
   }
   if (data?.error) throw new Error(data.error);
   return data;
+}
+
+async function sha256Base64(base64) {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function setSessionLink(session, token) {
@@ -1276,15 +1290,22 @@ async function applyEditedFilter() {
   editorStatus.classList.remove("error");
   try {
     const processedImage = await renderFilteredJpeg(editingSourceUrl, editingFilter);
+    const processedImageBase64 = processedImage.slice(processedImage.indexOf(",") + 1);
+    const processedImageSha256 = await sha256Base64(processedImageBase64);
     const result = await invokePhotoApi({
       action: "update-photo-filter",
       sessionId: requestSessionId,
       token: participantToken,
       frameNumber: editingFrameIndex + 1,
       filter: editingFilter,
-      processedImageBase64: processedImage.slice(processedImage.indexOf(",") + 1),
+      processingContract: filteredPhotoContract,
+      processedImageBase64,
+      processedImageSha256,
     });
-    if (result.processed_image !== true) {
+    if (!isFilteredPhotoReceipt(result, {
+      filter: editingFilter,
+      processedImageSha256,
+    })) {
       throw new Error("The photo service did not confirm the filtered image. Update the stillmate-photos function and retry.");
     }
     if (sessionId !== requestSessionId || participant !== requestParticipant ||
@@ -1470,6 +1491,12 @@ async function submitCollaborativePhoto(frame) {
     render();
   }
   const processedImageData = frame[processedProperty];
+  const sourceImageBase64 = sourceImageData.slice(sourceImageData.indexOf(",") + 1);
+  const processedImageBase64 = processedImageData.slice(processedImageData.indexOf(",") + 1);
+  const [sourceImageSha256, processedImageSha256] = await Promise.all([
+    sha256Base64(sourceImageBase64),
+    sha256Base64(processedImageBase64),
+  ]);
   const operationStorageKey = `stillmate-upload:${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
   const operationId = getStableOperationId(
     frame,
@@ -1489,17 +1516,24 @@ async function submitCollaborativePhoto(frame) {
   const uploadKey = `${uploadSessionId}:${uploadParticipant}:${frameNumber}`;
 
   const uploadResult = await uploadCoordinator.run(uploadKey, () => invokePhotoApi({
-    action: "submit-photo",
+    action: "submit-filtered-photo",
     sessionId: uploadSessionId,
     token: uploadToken,
     frameNumber,
     operationId,
     filter,
-    imageBase64: sourceImageData.slice(sourceImageData.indexOf(",") + 1),
-    processedImageBase64: processedImageData.slice(processedImageData.indexOf(",") + 1),
+    processingContract: filteredPhotoContract,
+    imageBase64: sourceImageBase64,
+    sourceImageSha256,
+    processedImageBase64,
+    processedImageSha256,
   }));
-  if (uploadResult?.processed_image !== true) {
-    throw new Error("The photo service did not confirm the filtered image. Update the stillmate-photos function and retry.");
+  if (!isFilteredPhotoReceipt(uploadResult, {
+    filter,
+    sourceImageSha256,
+    processedImageSha256,
+  })) {
+    throw new Error("The photo service did not verify the stored filtered image. Your capture is still available; retry the same confirmation.");
   }
 
   const currentFrame = frames[frameNumber - 1];
